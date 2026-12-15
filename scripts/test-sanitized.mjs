@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -50,15 +51,31 @@ if (typeof sanitizer !== 'string' || !Object.hasOwn(SANITIZERS, sanitizer)) {
 }
 const { library, env } = SANITIZERS[sanitizer];
 
-// The command running now, which a SIGINT or SIGTERM is forwarded to.
+const RESTORE_HINT =
+	'test-sanitized: the release build was not restored; run: npm run build:native';
+
+// Signals a command's whole process group (a build's compilers too), if it's still running.
+function signalGroup(child, signal) {
+	try {
+		process.kill(-child.pid, signal);
+	} catch (err) {
+		if (err?.code !== 'ESRCH') throw err;
+	}
+}
+
+// The command running now, in a process group of its own, which a SIGINT or SIGTERM is forwarded to.
 let current = null;
 let interrupted = null;
 for (const signal of ['SIGINT', 'SIGTERM']) {
 	process.on(signal, () => {
-		// a second signal stops waiting for the restore
-		if (interrupted) process.exit(130);
+		// a second signal stops the restore too
+		if (interrupted) {
+			if (current) signalGroup(current, 'SIGKILL');
+			console.error(RESTORE_HINT);
+			process.exit(128 + os.constants.signals[signal]);
+		}
 		interrupted = signal;
-		current?.kill(signal);
+		if (current) signalGroup(current, signal);
 	});
 }
 
@@ -69,6 +86,7 @@ function run(command, args, extraEnv = {}) {
 			cwd: root,
 			stdio: 'inherit',
 			env: { ...process.env, ...extraEnv },
+			detached: true,
 		});
 		current = child;
 		child.on('error', reject);
@@ -171,6 +189,9 @@ try {
 		buildScript,
 		...(hadServer ? ['--server'] : []),
 	]);
-	if (restored !== 0) status = restored;
+	if (restored !== 0) {
+		console.error(RESTORE_HINT);
+		status = restored;
+	}
 }
-process.exit(interrupted ? 130 : status);
+process.exit(interrupted ? 128 + os.constants.signals[interrupted] : status);

@@ -99,6 +99,34 @@ describe('build-native.mjs', () => {
 		expect(result.stdout).toMatch(/would build build\/[\w-]+-[0-9a-f]{8} /);
 	});
 
+	const linuxIt = process.platform === 'linux' ? it : it.skip;
+	linuxIt("makes TSan builds instrument and use each library's own std::string", () => {
+		for (const debug of [false, true]) {
+			const result = spawnSync(
+				process.execPath,
+				[
+					'scripts/build-native.mjs',
+					'--dry-run',
+					'--sanitize=thread',
+					...(debug ? ['--debug'] : []),
+				],
+				{ encoding: 'utf8' }
+			);
+			expect(result.status).toBe(0);
+			const defines = JSON.parse(result.stdout.slice(result.stdout.indexOf('{')));
+			const config = debug ? 'DEBUG' : 'RELEASE';
+			expect(defines[`CMAKE_CXX_FLAGS_${config}`]).toContain(
+				'-D_GLIBCXX_ASSERTIONS'
+			);
+			expect(defines[`CMAKE_SHARED_LINKER_FLAGS_${config}`]).toBe(
+				'-Wl,-Bsymbolic-functions'
+			);
+			expect(defines[`CMAKE_MODULE_LINKER_FLAGS_${config}`]).toBe(
+				'-Wl,-Bsymbolic-functions'
+			);
+		}
+	});
+
 	it('built in Node-API mode, without downloading Node headers', () => {
 		// the build directory the staged prebuild came from: the one with the newest addon
 		const platform = `${process.platform}-${process.arch}`;

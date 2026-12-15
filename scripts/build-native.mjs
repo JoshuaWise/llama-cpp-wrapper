@@ -252,12 +252,22 @@ function cmakeDefines(options, build) {
 		...PUBLISHED_DEFAULTS,
 		...options.defines,
 	};
-	// line tables let GCC's sanitizer runtimes name frames (needed for suppressions); Debug builds have them already.
-	// For TSan, libstdc++'s assertions also stop std::string's members running from the uninstrumented libstdc++
-	// (its extern templates), where TSan can't see their memory accesses.
+	// line tables let GCC's sanitizer runtimes name frames (needed for suppressions); Debug builds have them already
 	if (options.sanitize && !options.debug) {
 		defines.CMAKE_C_FLAGS_RELEASE ??= '-O3 -DNDEBUG -g1';
-		defines.CMAKE_CXX_FLAGS_RELEASE ??= `-O3 -DNDEBUG -g1${options.sanitize === 'thread' ? ' -D_GLIBCXX_ASSERTIONS' : ''}`;
+		defines.CMAKE_CXX_FLAGS_RELEASE ??= '-O3 -DNDEBUG -g1';
+	}
+	// For TSan with libstdc++ (Linux): its assertions stop std::string's members running from the uninstrumented
+	// libstdc++ (its extern templates), where TSan can't see their memory accesses, and -Bsymbolic-functions makes each
+	// library call its own instrumented copies, whatever loads first. libc++ (macOS) has no such switch.
+	if (options.sanitize === 'thread' && process.platform === 'linux') {
+		const config = options.debug ? 'DEBUG' : 'RELEASE';
+		const base = options.debug ? '-g' : '-O3 -DNDEBUG -g1';
+		defines[`CMAKE_CXX_FLAGS_${config}`] =
+			`${defines[`CMAKE_CXX_FLAGS_${config}`] ?? base} -D_GLIBCXX_ASSERTIONS`;
+		for (const kind of ['SHARED', 'MODULE'])
+			defines[`CMAKE_${kind}_LINKER_FLAGS_${config}`] ??=
+				'-Wl,-Bsymbolic-functions';
 	}
 	if (process.platform === 'darwin') defines.CMAKE_OSX_DEPLOYMENT_TARGET ??= '13.3';
 	return defines;
