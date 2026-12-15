@@ -356,7 +356,7 @@ A throwaway C++ harness (no Node) linked against the submodule's `server-context
 
 Exit: a written note of results, the list of required upstream patches, and either confirmation of this architecture or the specific blocker.
 
-> **Status: implemented (awaiting review).**
+> **Status: done (reviewed clean).**
 >
 > Results (pinned revision `b13298` / `4b6414f`, CPU build on linux-arm64; the spike was a throwaway harness and isn't kept):
 >
@@ -381,7 +381,7 @@ Exit: a written note of results, the list of required upstream patches, and eith
 - Repository, submodule pinned to a release tag, `patches/` with the args patch, `CMakeLists.txt`, `scripts/build-native.mjs` (cmake-js) staging into `prebuilds/<platform>/`, TS compile to CommonJS, the `package.json` described in "Published package" (`exports`, `files`, `engines`), lint/format, and CI building macOS arm64 and Linux x64 on Node 24.
 - The addon exports only `llamaCppBuild` and a no-op `ping()`; backend loading via `dladdr` works from a copied directory.
 
-> **Status: implemented (awaiting review).**
+> **Status: done (clean after seven review rounds).**
 >
 > - `ping()` loads the backends and returns the registered backend names, which the tests use to check backend loading (including from a copied directory, where `process.report`'s list of loaded shared objects confirms every llama.cpp library came from the copy).
 > - Verified on linux-arm64 (Vulkan + all arm64 CPU variants): every staged binary has an rpath of `$ORIGIN` only and needs only system libraries (and `libvulkan.so.1` for the Vulkan backend). `libggml-vulkan.so` is 13 MB and the whole linux-arm64 directory 38 MB.
@@ -411,7 +411,7 @@ Exit: a written note of results, the list of required upstream patches, and eith
 
 - `api.ts` (`makeApi`), the `"."` and per-platform entry points, `Engine`, `options.ts`, `sse.ts`, `chat-stream.ts`, `errors.ts`, `types.ts`. TS unit tests.
 
-> **Status: implemented (awaiting review).**
+> **Status: done (clean after two review rounds).**
 >
 > - `Engine.close()` stops in-flight work and resolves once the native engine is closed and every in-flight request has settled. A request stopped by a signal rejects with `AbortError` (with `chat()`'s partial result); one stopped by `close()` rejects with a `LlamaCppError` of type `unavailable_error`, as does a load stopped by `close()`.
 > - Unit tests cover the SSE parser, chunk accumulation, error mapping, option mapping, and `Engine` against a fake native engine; `test/native/api.test.ts` runs the public API against a real model.
@@ -419,6 +419,11 @@ Exit: a written note of results, the list of required upstream patches, and eith
 ### Phase 4 — Feature coverage
 
 Wire and test each requirement, in this order (each is small, because the mechanism already exists upstream): chat with tools; reasoning effort/budget/message and `endReasoning`; token counting; structured output on the chat prompt; checkpoints and prefix reuse on hybrid/SWA models; `-np` concurrency; embeddings; multimodal (image, audio, video); MTP.
+
+> **Status: implemented (awaiting review).**
+>
+> - `test/native/features.test.ts` runs each requirement that a model small enough for CI can show, through the public API: Qwen3 0.6B for tool calls (and a tool-result round trip), reasoning on/off, the reasoning budget and its message, `endReasoning`, exact prompt token counts with tools, per-request sampling (DRY included), and a JSON-schema/grammar completion of the chat prompt that reuses its cached prefix; LFM2 (hybrid) for checkpoint rollback after an edited message; bge-small for embeddings (texts and token arrays); SmolVLM for images, and a video input failing only its own request when there's no `ffmpeg`; stories15M for concurrent slots with a per-slot context.
+> - Reasoning effort, SWA models, audio, video decoding, and MTP need larger models; the acceptance suite (Phase 5) covers them.
 
 ### Phase 5 — Verification
 
