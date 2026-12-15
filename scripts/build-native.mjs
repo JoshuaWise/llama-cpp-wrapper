@@ -31,6 +31,9 @@ const RESERVED_OPTIONS = new Set([
 	'CMAKE_LIBRARY_OUTPUT_DIRECTORY',
 	'CMAKE_RUNTIME_OUTPUT_DIRECTORY',
 	'CMAKE_OSX_ARCHITECTURES',
+	// cmake-js sets these itself, after any pass-through definition
+	'CMAKE_CXX_FLAGS',
+	'CMAKE_SHARED_LINKER_FLAGS',
 	'BUILD_SHARED_LIBS',
 	'GGML_BACKEND_DL',
 	'LLAMA_BUILD_COMMON',
@@ -44,6 +47,36 @@ const RESERVED_OPTIONS = new Set([
 	'LLAMA_CONNECT',
 	'LLAMA_OPENSSL',
 	'LLAMA_TOOLS_INSTALL',
+]);
+
+// The llama.cpp options of the published builds. Passed on every configure, so that a value from an earlier
+// configure (or from npm configuration) can't linger in a build directory's cache; pass-through -D options override them.
+const PUBLISHED_DEFAULTS = {
+	GGML_NATIVE: 'OFF',
+	GGML_OPENMP: 'OFF',
+	MTMD_VIDEO: 'ON',
+	...(process.platform === 'darwin' || process.platform === 'linux'
+		? { GGML_CPU_ALL_VARIANTS: 'ON' }
+		: {}),
+	...(process.platform === 'darwin'
+		? { GGML_METAL: 'ON', GGML_METAL_EMBED_LIBRARY: 'ON', GGML_BLAS: 'OFF' }
+		: { GGML_VULKAN: 'ON' }),
+};
+
+// Definitions cmake-js adds itself; each may appear once.
+const CMAKE_JS_DEFINES = new Set([
+	'CMAKE_JS_INC',
+	'CMAKE_JS_LIB',
+	'CMAKE_JS_SRC',
+	'CMAKE_JS_VERSION',
+	'CMAKE_LIBRARY_OUTPUT_DIRECTORY',
+	'CMAKE_MSVC_RUNTIME_LIBRARY',
+	'CMAKE_CXX_FLAGS',
+	'CMAKE_SHARED_LINKER_FLAGS',
+	'CMAKE_OSX_ARCHITECTURES',
+	'NODE_ARCH',
+	'NODE_RUNTIME',
+	'NODE_RUNTIMEVERSION',
 ]);
 
 function fail(message) {
@@ -191,6 +224,7 @@ function cmakeDefines(options, build) {
 				];
 			})
 		),
+		...PUBLISHED_DEFAULTS,
 		...options.defines,
 	};
 	if (process.platform === 'darwin') defines.CMAKE_OSX_DEPLOYMENT_TARGET ??= '13.3';
@@ -221,19 +255,21 @@ function checkNoOverrides(buildDir, options, defines) {
 		}
 	);
 	const values = new Map();
-	for (const [, key, value] of printed.matchAll(
-		/'-D([A-Za-z_][A-Za-z0-9_]*)(?::[A-Z]+)?=([^']*)'/g
+	// cmake-js prints the command as a JS array: values are single-quoted, or double-quoted if they contain a quote
+	for (const [, , key, value] of printed.matchAll(
+		/(['"])-D([A-Za-z_][A-Za-z0-9_]*)(?::[A-Z]+)?=(.*?)\1(?=,|\s*\])/g
 	)) {
 		values.set(key, [...(values.get(key) ?? []), value]);
 	}
-	const expected = { ...defines, CMAKE_OSX_ARCHITECTURES: process.arch };
-	for (const [key, value] of Object.entries(expected)) {
-		const other = (values.get(key) ?? []).find(
-			(v) => v !== value && !(key === 'CMAKE_OSX_ARCHITECTURES' && v === '')
-		);
-		if (other !== undefined) {
+	for (const [key, found] of values) {
+		const overridden =
+			key in defines
+				? found.some((v) => v !== defines[key])
+				: !CMAKE_JS_DEFINES.has(key) || found.length > 1;
+		if (overridden) {
 			fail(
-				`npm configuration (an npm_cmake_* variable or a cmake_* key in an .npmrc) sets ${key}=${other}`
+				`npm configuration (an npm_cmake_* variable or a cmake_* key in an .npmrc) sets ${key}=${found[found.length - 1]}; `
+					+ 'remove it, or pass the option as -D after --'
 			);
 		}
 	}
@@ -259,14 +295,27 @@ function configureAndBuild(buildDir, options, defines) {
 	];
 	if (options.debug) build.push('--debug');
 	run(process.execPath, [...build, '--parallel', String(jobs)], env);
-	if (options.server) {
-		// llama-server from the same tree, for the parity tests; it's never staged
-		run(
-			process.execPath,
-			[...build, '--parallel', String(jobs), '--target', 'llama-server'],
-			env
-		);
-	}
+}
+
+// Builds llama-server from the same tree, for the parity tests. It runs after staging, so it's never staged.
+function buildServer(buildDir, options) {
+	const build = [
+		path.join(root, 'node_modules', 'cmake-js', 'bin', 'cmake-js'),
+		'build',
+		'--out',
+		buildDir,
+	];
+	if (options.debug) build.push('--debug');
+	const jobs = jobCount();
+	const env = {
+		...process.env,
+		CMAKE_BUILD_PARALLEL_LEVEL: String(Math.max(1, Math.floor(jobs / 2))),
+	};
+	run(
+		process.execPath,
+		[...build, '--parallel', String(jobs), '--target', 'llama-server'],
+		env
+	);
 }
 
 // The install name (macOS) or SONAME (Linux) of a shared library, which is the name its dependents load it by. Backend
@@ -370,3 +419,4 @@ fs.rmSync(stageDir, { recursive: true, force: true });
 applyPatches();
 configureAndBuild(buildDir, options, defines);
 stage(buildDir);
+if (options.server) buildServer(buildDir, options);

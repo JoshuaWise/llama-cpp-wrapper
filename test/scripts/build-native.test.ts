@@ -57,6 +57,9 @@ describe('build-native.mjs', () => {
 		for (const [key, value] of [
 			['npm_cmake_GGML_CUDA', 'ON'],
 			['npm_cmake_CMAKE_BUILD_TYPE', 'Debug'],
+			// a published-build default, and an option the build doesn't set at all
+			['npm_cmake_GGML_OPENMP', 'ON'],
+			['npm_cmake_SOME_OPTION', '1'],
 		]) {
 			const result = rejected([], { ...process.env, [key]: value });
 			expect(result.status).not.toBe(0);

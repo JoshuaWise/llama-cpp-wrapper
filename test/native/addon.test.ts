@@ -239,6 +239,8 @@ describe('native addon', () => {
 
 	it('stages only the addon and shared libraries', () => {
 		for (const name of fs.readdirSync(prebuildDir)) {
+			// built by --server for the parity tests, but never part of a prebuild
+			expect(name).not.toMatch(/^libllama-server/);
 			expect(
 				name === 'llama-cpp-wrapper.node'
 					|| /^lib.*\.(so(\.\d+)*|dylib)$/.test(name)

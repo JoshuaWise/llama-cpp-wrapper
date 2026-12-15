@@ -1,0 +1,56 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+const root = path.resolve(import.meta.dirname, '..');
+const llama = path.join(root, 'deps', 'llama.cpp');
+
+// The third-party code compiled into the prebuilt binaries, with where its license text lives in the submodule.
+// `between` extracts the license from a source file: the text from the first marker up to and including the second.
+const COMPONENTS = [
+	{ name: 'llama.cpp and ggml', file: 'LICENSE' },
+	{ name: 'nlohmann/json', file: 'licenses/LICENSE-jsonhpp' },
+	{ name: 'shaderc (Vulkan backend)', file: 'licenses/LICENSE-shaderc' },
+	{ name: 'cpp-httplib', file: 'vendor/cpp-httplib/LICENSE' },
+	{ name: 'wuffs', file: 'vendor/wuffs/LICENSE' },
+	{ name: 'sha256', file: 'vendor/hash/sha256/LICENSE' },
+	{ name: 'xxHash', file: 'vendor/hash/xxhash/LICENSE' },
+	{ name: 'rotate-bits', file: 'vendor/hash/rotate-bits/LICENSE.md' },
+	{
+		name: 'miniaudio',
+		file: 'vendor/miniaudio/miniaudio.h',
+		between: [
+			'This software is available as a choice of the following licenses.',
+			'SOFTWARE.\n',
+		],
+		last: true,
+	},
+	{
+		name: 'subprocess.h (sheredom)',
+		file: 'vendor/sheredom/subprocess.h',
+		between: ['This is free and unencumbered software', 'unlicense.org/>'],
+	},
+];
+
+function licenseText({ file, between, last }) {
+	const text = fs.readFileSync(path.join(llama, file), 'utf8');
+	if (!between) return text.trim();
+	const start = last ? text.lastIndexOf(between[0]) : text.indexOf(between[0]);
+	const end = text.indexOf(between[1], start);
+	if (start === -1 || end === -1) throw new Error(`license text not found in ${file}`);
+	return text
+		.slice(start, end + between[1].length)
+		.split('\n')
+		.map((line) => line.replace(/^\s{0,3}/, ''))
+		.join('\n')
+		.trim();
+}
+
+// Writes THIRD_PARTY_LICENSES from the pinned llama.cpp submodule (run after bumping it).
+const sections = COMPONENTS.map(
+	(c) => `${'='.repeat(78)}\n${c.name}\n${'='.repeat(78)}\n\n${licenseText(c)}\n`
+);
+const header =
+	'llama-cpp-wrapper bundles prebuilt binaries of llama.cpp (https://github.com/ggml-org/llama.cpp) and the\n'
+	+ 'third-party code it compiles in. Their licenses follow.\n\n';
+fs.writeFileSync(path.join(root, 'THIRD_PARTY_LICENSES'), header + sections.join('\n'));
+console.log(`wrote THIRD_PARTY_LICENSES (${COMPONENTS.length} components)`);
