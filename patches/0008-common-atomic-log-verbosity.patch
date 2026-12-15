@@ -1,0 +1,56 @@
+diff --git a/common/log.cpp b/common/log.cpp
+index e143b2b..6cd006e 100644
+--- a/common/log.cpp
++++ b/common/log.cpp
+@@ -13,15 +13,17 @@
+ #include <thread>
+ #include <vector>
+ #include <algorithm>
++#include <atomic>
+ 
+-int common_log_verbosity_thold = LOG_DEFAULT_LLAMA;
++// read by every log call, possibly while another thread sets it (e.g. while parsing arguments)
++static std::atomic<int> common_log_verbosity_thold{LOG_DEFAULT_LLAMA};
+ 
+ int common_log_get_verbosity_thold(void) {
+-    return common_log_verbosity_thold;
++    return common_log_verbosity_thold.load(std::memory_order_relaxed);
+ }
+ 
+ void common_log_set_verbosity_thold(int verbosity) {
+-    common_log_verbosity_thold = verbosity;
++    common_log_verbosity_thold.store(verbosity, std::memory_order_relaxed);
+ }
+ 
+ static bool common_log_jsonl = false;
+@@ -93,7 +95,7 @@ struct common_log_entry {
+         if (!fcur) {
+             // stderr displays DBG messages only when their verbosity level is not higher than the threshold
+             // these messages will still be logged to a file
+-            if (level == GGML_LOG_LEVEL_DEBUG && common_log_verbosity_thold < LOG_DEFAULT_DEBUG) {
++            if (level == GGML_LOG_LEVEL_DEBUG && common_log_get_verbosity_thold() < LOG_DEFAULT_DEBUG) {
+                 return;
+             }
+ 
+@@ -573,7 +575,7 @@ void common_log_default_callback(enum ggml_log_level level, const char * text, v
+         level = GGML_LOG_LEVEL_DEBUG;
+     }
+     auto verbosity = common_log_get_verbosity(level);
+-    if (verbosity <= common_log_verbosity_thold) {
++    if (verbosity <= common_log_get_verbosity_thold()) {
+         common_log_add(common_log_main(), level, "%s", text);
+     }
+ }
+diff --git a/common/log.h b/common/log.h
+index b55a7fd..15a5ca2 100644
+--- a/common/log.h
++++ b/common/log.h
+@@ -41,7 +41,7 @@ enum log_colors {
+ // set via common_log_set_verbosity()
+ int  common_log_get_verbosity_thold(void);
+ 
+-void common_log_set_verbosity_thold(int verbosity); // not thread-safe
++void common_log_set_verbosity_thold(int verbosity);
+ 
+ bool common_log_get_jsonl(void);
+ 

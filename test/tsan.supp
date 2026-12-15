@@ -8,9 +8,6 @@ race:node::
 race:uv_
 
 # Benign races inside llama.cpp, reviewed and left upstream:
-# - the log verbosity threshold is one process-wide int, written by argument parsing (serialized) and read by every
-#   log call; a whole int is never torn
-race:common_log_set_verbosity_thold
 # - every server_context constructor sets mtmd's process-wide logger to the same callback
 race:mtmd_log_set
 race:mtmd_helper_log_set
