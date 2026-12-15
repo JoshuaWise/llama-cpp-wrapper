@@ -22,6 +22,7 @@ export type ContentPart =
 			readonly type: 'input_audio';
 			readonly input_audio: { readonly data: string; readonly format: string };
 	  }
+	| { readonly type: 'input_video'; readonly input_video: { readonly url: string } }
 	| { readonly type: string; readonly [key: string]: unknown };
 
 // A tool call, as the model made it: arguments are a JSON string in the model's own formatting.
@@ -173,6 +174,9 @@ export interface CompletionResult {
 	readonly stop_type?: string;
 	readonly tokens_evaluated?: number;
 	readonly tokens_predicted?: number;
+	readonly truncated?: boolean;
+	// the sampling settings the completion was generated with
+	readonly generation_settings?: { readonly [key: string]: unknown };
 	readonly timings?: Timings;
 	readonly [key: string]: unknown;
 }

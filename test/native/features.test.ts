@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { ChatMessage, ChatRequest, Engine, loadEngine, Tool } from '../../dist/index';
 import { models, quiet } from './native';
@@ -108,7 +109,7 @@ describe('chat with Qwen3', () => {
 	it('separates reasoning from content, and can turn reasoning off', async () => {
 		const request: ChatRequest = {
 			messages: [{ role: 'user', content: 'What is 2+3? Answer briefly.' }],
-			max_tokens: 300,
+			max_tokens: 600,
 			temperature: 0,
 		};
 		const thinking = await engine.chat(request);
@@ -175,6 +176,38 @@ describe('chat with Qwen3', () => {
 		expect(result.parts.map((p) => p.type)).toEqual(['content']);
 	});
 
+	it("keeps an assistant turn's reasoning in the history the template renders", async () => {
+		// Qwen3 renders reasoning for assistant turns after the last user message (a tool-call loop)
+		const history = (reasoning: string | undefined): ChatRequest => ({
+			messages: [
+				{ role: 'user', content: 'Weather in Paris?' },
+				{
+					role: 'assistant',
+					content: '',
+					reasoning_content: reasoning,
+					tool_calls: [
+						{
+							id: 'c1',
+							type: 'function',
+							function: {
+								name: 'get_weather',
+								arguments: '{"city":"Paris"}',
+							},
+						},
+					],
+				},
+				{ role: 'tool', tool_call_id: 'c1', content: '{"temperature":21}' },
+			],
+			tools: [weatherTool],
+		});
+		expect(await engine.applyTemplate(history('I should look up Paris.'))).toContain(
+			'I should look up Paris.'
+		);
+		expect(await engine.applyTemplate(history(undefined))).not.toContain(
+			'I should look up Paris.'
+		);
+	});
+
 	it('counts the exact prompt tokens, tools included', async () => {
 		const request: ChatRequest = {
 			messages: [
@@ -189,14 +222,12 @@ describe('chat with Qwen3', () => {
 		expect(await engine.countChatTokens(request)).toBe(result.usage?.prompt_tokens);
 	});
 
-	it('accepts per-request sampling settings, DRY included', async () => {
-		const result = await engine.chat({
-			messages: [{ role: 'user', content: 'Count from one to five.' }],
-			max_tokens: 20,
+	it('applies per-request sampling settings, DRY included', async () => {
+		const settings = {
 			temperature: 0.7,
-			top_k: 20,
+			top_k: 17,
 			top_p: 0.9,
-			min_p: 0.05,
+			min_p: 0.07,
 			repeat_penalty: 1.1,
 			frequency_penalty: 0.1,
 			presence_penalty: 0.1,
@@ -206,9 +237,26 @@ describe('chat with Qwen3', () => {
 			dry_penalty_last_n: 64,
 			dry_sequence_breakers: ['\n', ':'],
 			seed: 42,
+		};
+		const chat = await engine.chat({
+			messages: [{ role: 'user', content: 'Count from one to five.' }],
+			max_tokens: 20,
+			...settings,
 			...noThinking,
 		});
-		expect(result.usage?.completion_tokens).toBeGreaterThan(0);
+		expect(chat.usage?.completion_tokens).toBeGreaterThan(0);
+		// chat and raw completions share llama.cpp's parameter parsing; a completion echoes what it applied
+		const completion = await engine.complete({
+			prompt: 'One, two,',
+			n_predict: 4,
+			...settings,
+		});
+		// echoed back as 32-bit floats
+		const applied = completion.generation_settings ?? {};
+		for (const [key, value] of Object.entries(settings)) {
+			if (typeof value === 'number') expect(applied[key]).toBeCloseTo(value, 5);
+			else expect(applied[key]).toEqual(value);
+		}
 	});
 
 	it('constrains a completion of the chat prompt by a JSON schema, reusing the cached prefix', async () => {
@@ -374,8 +422,13 @@ describe('multimodal (SmolVLM)', () => {
 			expect(await ask([255, 0, 0])).toMatch(/red/i);
 			expect(await ask([0, 0, 255])).toMatch(/blue/i);
 
-			// video is decoded by a runtime ffmpeg
-			if (!spawnSync('ffmpeg', ['-version']).error) {
+			// video is decoded by a runtime ffmpeg (and ffprobe)
+			const hasFfmpeg = ['ffmpeg', 'ffprobe'].every(
+				(tool) => !spawnSync(tool, ['-version']).error
+			);
+			if (process.env.LLAMA_CPP_WRAPPER_REQUIRE_FFMPEG)
+				expect(hasFfmpeg).toBe(true);
+			if (hasFfmpeg) {
 				const result = await engine.chat(videoRequest());
 				expect(text(result.parts, 'content')).toMatch(/red/i);
 			}
@@ -387,7 +440,10 @@ describe('multimodal (SmolVLM)', () => {
 
 describe('video without ffmpeg (SmolVLM)', () => {
 	it('fails only the video request', () => {
-		// a child process whose PATH has no ffmpeg
+		// a child process whose PATH has no ffmpeg (an empty directory: it runs node by its full path)
+		const emptyDir = fs.mkdtempSync(
+			path.join(os.tmpdir(), 'llama-cpp-wrapper-path-')
+		);
 		const script = `
 			const { loadEngine } = require(${JSON.stringify(path.resolve('dist/index'))});
 			(async () => {
@@ -402,22 +458,74 @@ describe('video without ffmpeg (SmolVLM)', () => {
 					() => ({ ok: true }),
 					(err) => ({ ok: false, name: err.name, status: err.status })
 				);
-				const after = await engine.chat({ messages: [{ role: 'user', content: 'Say hi.' }], max_tokens: 2 });
+				const after = await engine.chat({ messages: [{ role: 'user', content: 'Say hi.' }], max_tokens: 2, temperature: 0 });
 				await engine.close();
-				console.log(JSON.stringify({ ...outcome, after: after.usage.completion_tokens }));
+				console.log(JSON.stringify({ ...outcome, after: after.usage.completion_tokens > 0 }));
 			})();
 		`;
 		const child = spawnSync(process.execPath, ['-e', script], {
-			env: { ...process.env, PATH: path.dirname(process.execPath) },
+			env: { ...process.env, PATH: emptyDir },
 			encoding: 'utf8',
+			timeout: 300_000,
 		});
+		fs.rmdirSync(emptyDir);
 		const lines = child.stdout.trim().split('\n');
+		expect({
+			status: child.status,
+			stderr: child.status === 0 ? '' : child.stderr,
+		}).toEqual({ status: 0, stderr: '' });
 		expect(JSON.parse(lines[lines.length - 1])).toEqual({
 			ok: false,
 			name: 'LlamaCppError',
 			status: 400,
-			after: 2,
+			after: true,
 		});
+	});
+});
+
+describe('load options', () => {
+	it('loads with a quantized KV cache', async () => {
+		const engine = await loadEngine({
+			model: models.qwen3,
+			contextSize: 512,
+			parallel: 1,
+			cacheTypeK: 'q8_0',
+			cacheTypeV: 'q8_0',
+			args: quiet,
+		});
+		try {
+			const result = await engine.chat({
+				messages: [{ role: 'user', content: 'Hi' }],
+				max_tokens: 2,
+				...noThinking,
+			});
+			expect(result.usage?.completion_tokens).toBeGreaterThan(0);
+		} finally {
+			await engine.close();
+		}
+	});
+
+	it('loads with YaRN scaling, metadata overrides, and without mmap', async () => {
+		const engine = await loadEngine({
+			model: models.stories,
+			contextSize: 512,
+			parallel: 1,
+			ropeScaling: { type: 'yarn', factor: 2, originalContextSize: 256 },
+			// stories15M's <s> is token 1 and </s> token 2: swap them
+			overrideKv: [
+				'tokenizer.ggml.bos_token_id=int:2',
+				'tokenizer.ggml.eos_token_id=int:1',
+			],
+			loadMode: 'none',
+			args: quiet,
+		});
+		try {
+			const props: unknown = await engine.request('props', undefined);
+			expect(props).toMatchObject({ bos_token: '</s>', eos_token: '<s>' });
+			expect(engine.meta.contextSize).toBe(512);
+		} finally {
+			await engine.close();
+		}
 	});
 });
 
@@ -454,6 +562,7 @@ describe('slots', () => {
 			).rejects.toMatchObject({
 				name: 'ContextSizeExceededError',
 				contextSize: 128,
+				promptTokens: expect.any(Number),
 			});
 
 			// generation stops when the slot's context is full; it never shifts
@@ -463,6 +572,7 @@ describe('slots', () => {
 				ignore_eos: true,
 			});
 			expect(full.stop_type).toBe('limit');
+			expect(full.truncated).toBe(true);
 			expect((full.tokens_evaluated ?? 0) + (full.tokens_predicted ?? 0)).toBe(128);
 		} finally {
 			await engine.close();

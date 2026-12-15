@@ -39,7 +39,7 @@ jobs:
 
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
-        run: brew install ninja
+        run: brew install ninja ffmpeg
 
       - run: npm ci
 
@@ -56,6 +56,8 @@ jobs:
         env:
           # the runners have no GPU: select the software Vulkan device explicitly
           GGML_VK_VISIBLE_DEVICES: ${{ runner.os == 'Linux' && '0' || '' }}
+          # fail, rather than skip, the video test if ffmpeg is missing
+          LLAMA_CPP_WRAPPER_REQUIRE_FFMPEG: '1'
         run: npm test -- --runInBand
 
       - name: Check formatting
