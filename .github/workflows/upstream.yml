@@ -5,6 +5,10 @@ on:
     - cron: '0 6 * * *'
   workflow_dispatch:
 
+# the Vulkan headers release builds use (see release.yml)
+env:
+  VULKAN_HEADERS: v1.4.371
+
 jobs:
   # Builds and tests against llama.cpp master, so a change to the internals the bridge uses shows up before a bump.
   master:
@@ -20,7 +24,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libvulkan-dev mesa-vulkan-drivers
+      # as in ci.yml
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libvulkan-dev mesa-vulkan-drivers ffmpeg
+          git clone --depth=1 --branch "$VULKAN_HEADERS" https://github.com/KhronosGroup/Vulkan-Headers /tmp/vulkan-headers
+          cmake -S /tmp/vulkan-headers -B /tmp/vulkan-headers/build -DCMAKE_INSTALL_PREFIX=/usr/local
+          sudo cmake --install /tmp/vulkan-headers/build
       - name: Move llama.cpp to master
         run: |
           git -C deps/llama.cpp fetch --depth=1 origin master
@@ -34,6 +45,7 @@ jobs:
         run: npm test -- --runInBand
         env:
           GGML_VK_VISIBLE_DEVICES: '0'
+          LLAMA_CPP_WRAPPER_REQUIRE_FFMPEG: '1'
       - name: Report the breakage
         if: failure() && (steps.build.outcome == 'failure' || steps.test.outcome == 'failure')
         env:
@@ -60,7 +72,8 @@ jobs:
 
   # Keeps one pull request moving the submodule to the latest llama.cpp release tag. Creating pull requests needs the
   # repository setting "Allow GitHub Actions to create and approve pull requests". Pushes made with the workflow token
-  # don't trigger other workflows, so CI is started on the branch explicitly.
+  # don't trigger other workflows, so CI is started on the branch explicitly. The branch is rebuilt for each new tag,
+  # unless someone else has pushed to it; closing the pull request without merging skips that tag.
   release:
     runs-on: ubuntu-24.04
     concurrency: upstream-release
@@ -71,10 +84,13 @@ jobs:
       pull-requests: write
     env:
       BRANCH: bump/llama-cpp
+      BOT: github-actions
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
+          # the whole history, to tell the bot's commits on the branch from anyone else's
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -83,16 +99,37 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          latest=$(git ls-remote --tags --refs https://github.com/ggml-org/llama.cpp 'b*' | sed 's|.*refs/tags/||' | sort -V | tail -1)
+          latest=$(git ls-remote --tags --refs https://github.com/ggml-org/llama.cpp 'b*' | sed 's|.*refs/tags/||' \
+            | grep -E '^b[0-9]+$' | sort -V | tail -1)
           current=$(node -p 'require("./package.json").llamaCppTag')
-          proposed=$(gh pr list --head "$BRANCH" --state open --json title --jq '.[0].title')
+          title="Bump llama.cpp to $latest"
           echo "tag=$latest" >> "$GITHUB_OUTPUT"
-          # nothing to do when it's pinned already, or the open pull request proposes it
-          if [ "$latest" != "$current" ] && [ "$proposed" != "Bump llama.cpp to $latest" ]; then
+          # this repository's pull requests from the branch (not a fork's of the same name)
+          prs() { gh pr list --head "$BRANCH" --state "$1" --json title,isCrossRepository \
+            --jq '.[] | select(.isCrossRepository | not) | .title'; }
+          others=""
+          if git ls-remote --exit-code origin "refs/heads/$BRANCH" > /dev/null; then
+            others=$(git log "origin/main..origin/$BRANCH" --format=%an | grep -vx "$BOT" || true)
+          fi
+          if [ "$latest" = "$current" ]; then
+            echo "already at $latest"
+          elif prs open | grep -qxF "$title"; then
+            echo "the open pull request proposes $latest already"
+          elif prs closed | grep -qxF "$title"; then
+            echo "::notice::a pull request for $latest was closed without merging; skipping it"
+          elif [ -n "$others" ]; then
+            echo "::notice::$BRANCH has commits by others ($(echo $others | tr '\n' ' ')); not replacing it with $latest"
+          else
             echo "newer=true" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.latest.outputs.newer == 'true'
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libvulkan-dev mesa-vulkan-drivers
+        name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libvulkan-dev mesa-vulkan-drivers ffmpeg
+          git clone --depth=1 --branch "$VULKAN_HEADERS" https://github.com/KhronosGroup/Vulkan-Headers /tmp/vulkan-headers
+          cmake -S /tmp/vulkan-headers -B /tmp/vulkan-headers/build -DCMAKE_INSTALL_PREFIX=/usr/local
+          sudo cmake --install /tmp/vulkan-headers/build
       - if: steps.latest.outputs.newer == 'true'
         run: npm ci
       - if: steps.latest.outputs.newer == 'true'
@@ -100,13 +137,15 @@ jobs:
         run: node scripts/bump-llama-cpp.mjs ${{ steps.latest.outputs.tag }}
         env:
           GGML_VK_VISIBLE_DEVICES: '0'
+          LLAMA_CPP_WRAPPER_REQUIRE_FFMPEG: '1'
       - if: steps.latest.outputs.newer == 'true'
         name: Open or update the pull request
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.latest.outputs.tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          git config user.name github-actions
+          git config user.name "$BOT"
           git config user.email github-actions@users.noreply.github.com
           git checkout -B "$BRANCH"
           git add deps/llama.cpp package.json THIRD_PARTY_LICENSES
@@ -114,12 +153,17 @@ jobs:
           git push --force origin "$BRANCH"
           title="Bump llama.cpp to $TAG"
           body="Moves deps/llama.cpp to $TAG; the Linux build and tests passed."
-          if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
-            gh pr edit "$BRANCH" --title "$title" --body "$body"
+          pr=$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository \
+            --jq '.[] | select(.isCrossRepository | not) | .number' | head -1)
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --title "$title" --body "$body"
           else
             gh pr create --head "$BRANCH" --title "$title" --body "$body"
           fi
           gh workflow run ci.yml --ref "$BRANCH"
+          for issue in $(gh issue list --label bump-failed --state open --json number --jq '.[].number'); do
+            gh issue close "$issue" --comment "Bumping to $TAG worked: $RUN_URL"
+          done
       - name: Report the failed bump
         if: failure() && steps.bump.outcome == 'failure'
         env:

@@ -33,7 +33,9 @@ if (!/^b\d+$/.test(tag ?? ''))
 // the build applies patches in place, so the checkout may hold some of them, but nothing else (e.g. work on a patch)
 if (patchState(llamaDir, patches).applied < 0) {
 	fail(
-		'deps/llama.cpp has changes other than the patches; save them into patches/ or discard them, then re-run'
+		'deps/llama.cpp has changes other than the patches (work in progress, or an older version of them); save '
+			+ 'any work into patches/, then reset it with: '
+			+ 'git -C deps/llama.cpp checkout -- . && git -C deps/llama.cpp clean -fd'
 	);
 }
 git('checkout', '--', '.');

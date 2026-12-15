@@ -169,6 +169,9 @@ function applyPatches(unpinned) {
 // (unless --unpinned).
 // A shallow checkout has no history, so llama.cpp's own git-based build number would be wrong; it's passed explicitly.
 function llamaBuild(unpinned) {
+	if (!fs.existsSync(path.join(llamaDir, '.git'))) {
+		fail('deps/llama.cpp is missing; run: git submodule update --init');
+	}
 	if (unpinned) {
 		// any commit (e.g. upstream master): reports a release number only if a release tag names the commit
 		const tag = spawnSync(
@@ -195,9 +198,6 @@ function llamaBuild(unpinned) {
 	).llamaCppTag;
 	if (!/^b\d+$/.test(tag ?? ''))
 		fail('package.json must name the pinned llama.cpp release as "llamaCppTag"');
-	if (!fs.existsSync(path.join(llamaDir, '.git'))) {
-		fail('deps/llama.cpp is missing; run: git submodule update --init');
-	}
 	const tagCommit = () =>
 		spawnSync(
 			'git',

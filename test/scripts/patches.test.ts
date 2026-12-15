@@ -126,4 +126,54 @@ describe('patches.mjs', () => {
 			applied: 0,
 		});
 	});
+
+	it('reports an upstreamed patch and the ones a checkout has, together', () => {
+		git('apply', path.join(patchesDir, '0001-first.patch'));
+		git('commit', '-qam', 'upstream merged 0001');
+		git('apply', path.join(patchesDir, '0002-second.patch'));
+		expect(state()).toEqual({
+			upstream: ['0001-first.patch'],
+			broken: [],
+			applied: 1,
+			pending: [],
+		});
+	});
+
+	it('counts untracked files as other changes', () => {
+		write('scratch.txt', ['notes']);
+		expect(state()).toMatchObject({ applied: -1 });
+	});
+
+	it('handles a patch that adds a file', () => {
+		write('c.txt', ['new']);
+		git('add', '-N', 'c.txt');
+		fs.writeFileSync(path.join(patchesDir, '0003-new-file.patch'), git('diff'));
+		git('rm', '-q', '--cached', 'c.txt');
+		expect(state()).toMatchObject({ applied: -1 });
+		fs.rmSync(path.join(repo, 'c.txt'));
+		expect(state()).toMatchObject({ applied: 0 });
+		git('apply', path.join(patchesDir, '0001-first.patch'));
+		git('apply', path.join(patchesDir, '0002-second.patch'));
+		git('apply', path.join(patchesDir, '0003-new-file.patch'));
+		expect(state()).toMatchObject({ applied: 3, pending: [] });
+	});
+
+	it("starts from the checkout's own index", () => {
+		// a change the checkout's index is told to ignore stays hidden only if that index is used
+		git('update-index', '--assume-unchanged', 'b.txt');
+		write('b.txt', ['changed']);
+		expect(state()).toMatchObject({ applied: 0 });
+	});
+
+	it("refuses a directory that isn't a checkout", () => {
+		const nested = path.join(repo, 'nested');
+		fs.mkdirSync(nested);
+		const saved = repo;
+		repo = nested;
+		try {
+			expect(() => state()).toThrow(/isn't checked out/);
+		} finally {
+			repo = saved;
+		}
+	});
 });

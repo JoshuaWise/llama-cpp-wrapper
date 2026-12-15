@@ -97,9 +97,9 @@ The addon links llama.cpp's `server-context` library, parses an engine's argumen
 The bridge depends on these llama.cpp internals (not the stable C API), confined to `src/native/engine.cpp`, `args.cpp`, `request.cpp`, `routes.cpp`, `gpu.cpp`, and `backend.cpp`:
 
 - `server_context::{load_model, start_loop, terminate, get_meta}`, `server_context_meta`, and `server_prepare_params()`
-- `server_routes`: its constructor, `update_meta()`, and the handler members
-- `server_http_req` / `server_http_res` (`next()`, `on_complete()`), `server_error`, and `format_error_response()`
-- `common_params` (including the GPU placement fields `gpu.cpp` checks), `common_params_parse_no_exit()`, and `common_init()`
+- `server_routes`: its constructor, `update_meta()`, and the handler members (`server_http_context::handler_t`)
+- `server_http_req` / `server_http_res` (`next()`, `on_complete()`), `server_error`, `format_error_response()`, and `common_json_error`
+- `common_params` (including the GPU placement fields `gpu.cpp` checks), `common_params_parse_no_exit()`, `common_init()`, and `llama_build_number()` / `llama_commit()`
 
 A nightly CI job builds against llama.cpp `master` (skipping patches master already has) and opens an issue when these change.
 
@@ -113,7 +113,7 @@ A nightly CI job builds against llama.cpp `master` (skipping patches master alre
 node scripts/bump-llama-cpp.mjs b13400   # a llama.cpp release tag
 ```
 
-It moves the submodule, stops if a patch no longer applies or is upstream now (update or delete it, building with `--unpinned` meanwhile, then re-run), regenerates `THIRD_PARTY_LICENSES`, rebuilds, and runs the tests. It refuses to start if `deps/llama.cpp` has changes other than the patches. CI keeps a pull request like this open for the latest llama.cpp release (enable "Allow GitHub Actions to create and approve pull requests" in the repository settings), and opens an issue when a bump fails.
+It moves the submodule, stops if a patch no longer applies or is upstream now (update or delete it, building with `--unpinned` meanwhile, then re-run), regenerates `THIRD_PARTY_LICENSES`, rebuilds, and runs the tests. It refuses to start if `deps/llama.cpp` has changes other than the patches. CI keeps a pull request like this open for the latest llama.cpp release (closing it skips that release; it isn't replaced while it has commits by anyone else) (enable "Allow GitHub Actions to create and approve pull requests" in the repository settings), and opens an issue when a bump fails.
 
 ## License
 
