@@ -127,6 +127,24 @@ describe('engine lifecycle', () => {
 		expect(JSON.parse(whole.body).choices[0].message.content).toBe(text);
 	});
 
+	it('reports a cancelled request as aborted', async () => {
+		const streamed = engine.request(
+			'chat_completions',
+			chatBody('Once upon a time', 200, true),
+			() => {}
+		);
+		setTimeout(() => streamed.cancel(), 50);
+		const plain = engine.request(
+			'chat_completions',
+			chatBody('Once upon a time', 200, false)
+		);
+		setTimeout(() => plain.cancel(), 50);
+		for (const response of await Promise.all([streamed.promise, plain.promise])) {
+			expect(response.status).toBe(499);
+			expect(JSON.parse(response.body).error.type).toBe('abort');
+		}
+	});
+
 	it('stops generating when cancelled and keeps the partial output', async () => {
 		const chunks: string[] = [];
 		const req = engine.request(
@@ -334,6 +352,31 @@ describe('engine close', () => {
 		await req.promise; // settles, with whatever was produced
 	});
 
+	it('fails requests it stops as closed, not cancelled', async () => {
+		const engine = new (native().Engine)();
+		await engine.load(storiesArgs);
+		const chunks: string[] = [];
+		const req = engine.request(
+			'chat_completions',
+			chatBody('Once upon a time', 10_000, true),
+			(c) => chunks.push(c)
+		);
+		while (chunks.length < 2) await new Promise((r) => setTimeout(r, 10));
+		await engine.close();
+		const response = await req.promise;
+		expect(response.status).toBe(503);
+		expect(JSON.parse(response.body).error.type).toBe('unavailable_error');
+	});
+
+	it('refuses to load once closing has started', async () => {
+		const engine = new (native().Engine)();
+		const closing = engine.close();
+		await expect(engine.load(storiesArgs)).rejects.toMatchObject({
+			type: 'unavailable_error',
+		});
+		await closing;
+	});
+
 	it('works while a load is in progress', async () => {
 		const engine = new (native().Engine)();
 		const load = engine.load(storiesArgs);
@@ -467,6 +510,44 @@ describe('process integration', () => {
 		expect(child.signal).toBeNull();
 		expect(child.status).toBe(0);
 		expect(JSON.parse(child.last)).toEqual({ ok: true });
+	});
+
+	it('survives a load requested right after close(), then garbage collection', () => {
+		const script = `
+			for (let i = 0; i < 10; i++) {
+				const engine = new addon.Engine();
+				const closing = engine.close();
+				await engine.load(${JSON.stringify(storiesArgs)}).catch(() => undefined);
+				await closing;
+			}
+			for (let i = 0; i < 5; i++) { globalThis.gc(); await new Promise((r) => setTimeout(r, 20)); }
+			console.log(JSON.stringify({ ok: true }));
+		`;
+		const child = inChild(script, { nodeArgs: ['--expose-gc'] });
+		expect({ signal: child.signal, status: child.status }).toEqual({
+			signal: null,
+			status: 0,
+		});
+		expect(JSON.parse(child.last)).toEqual({ ok: true });
+	});
+
+	it('reloads after idle sleep even after a late cancelLoad()', () => {
+		// cancelLoad() after the load finished must not make the reload after sleeping fail (which aborts the process)
+		const script = `
+			const engine = new addon.Engine();
+			await engine.load([...${JSON.stringify(storiesArgs)}, '--sleep-idle-seconds', '1']);
+			engine.cancelLoad();
+			await new Promise((r) => setTimeout(r, 2500));
+			const response = await engine.request('chat_completions', ${JSON.stringify(chatBody('Hi', 2, false))}).promise;
+			await engine.close();
+			console.log(JSON.stringify({ status: response.status }));
+		`;
+		const child = inChild(script);
+		expect({ signal: child.signal, status: child.status }).toEqual({
+			signal: null,
+			status: 0,
+		});
+		expect(JSON.parse(child.last)).toEqual({ status: 200 });
 	});
 
 	it('exits cleanly with engines still loaded and requests in flight', () => {

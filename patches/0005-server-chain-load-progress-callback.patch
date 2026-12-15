@@ -1,34 +1,35 @@
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 98e6a17..1234e23 100644
+index 98e6a17..cbd9cec 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1087,6 +1087,10 @@ public:
+@@ -1087,6 +1087,11 @@ public:
  
      server_state_callback_t callback_state = [](server_state, json) -> void {};
  
-+    // the caller's params.load_progress_callback, chained from the server's own; returning false cancels the load
++    // the caller's params.load_progress_callback, chained from the server's own during the initial load only (returning
++    // false cancels it); a reload after sleeping must not fail, so it isn't consulted then
 +    llama_progress_callback load_progress_callback_user = nullptr;
 +    void * load_progress_callback_user_data = nullptr;
 +
      server_context_impl() {
          mtmd_helper_log_set(common_log_default_callback, nullptr);
      }
-@@ -1217,6 +1221,10 @@ private:
+@@ -1217,6 +1222,10 @@ private:
      static bool load_progress_callback(float progress, void * user_data) {
          auto * d = static_cast<load_progress_data *>(user_data);
          GGML_ASSERT(d);
-+        if (d->ctx->load_progress_callback_user &&
++        if (d->ctx->load_progress_callback_user && !d->ctx->sleeping &&
 +            !d->ctx->load_progress_callback_user(progress, d->ctx->load_progress_callback_user_data)) {
 +            return false;
 +        }
          // always emit the first and final sample; throttle the rest to one per 200ms
          {
              auto & t_last = d->t_last_load_progress_ms;
-@@ -1248,6 +1256,12 @@ private:
+@@ -1248,6 +1257,12 @@ private:
  
          const bool is_resume = sleeping;
  
-+        // on resume, params is params_base, whose callback is already the server's own
++        // on resume, params is params_base, whose callback is already the server's own (and the caller's isn't used)
 +        if (!is_resume) {
 +            load_progress_callback_user      = params.load_progress_callback;
 +            load_progress_callback_user_data = params.load_progress_callback_user_data;

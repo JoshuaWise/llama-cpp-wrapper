@@ -7,6 +7,7 @@
 #include "routes.h"
 
 #include "common.h"
+#include "log.h"
 #include "server-context.h"
 
 #include <atomic>
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -37,9 +39,19 @@ void register_exit_handler();
 // One in-flight request, shared between the JS-facing handle and the thread running it.
 struct request_state {
     std::atomic<bool> stop{false};
+    // set with `stop` when the engine closes, as opposed to the caller cancelling
+    std::atomic<bool> engine_closing{false};
     std::atomic<bool> done{false};
     std::thread thread;
 };
+
+// The response of a request that stopped early: cancelled by the caller, or stopped by the engine closing.
+route_response stopped_response(const request_state & request) {
+    if (request.engine_closing) {
+        return {503, R"({"error":{"code":503,"message":"the engine was closed","type":"unavailable_error"}})"};
+    }
+    return {499, R"({"error":{"code":499,"message":"the request was cancelled","type":"abort"}})"};
+}
 
 /*
  * An engine: one loaded model served by llama.cpp's server engine (server_context + server_routes), with a loop
@@ -51,6 +63,10 @@ class engine_core {
   public:
     // Loads the model; runs on the load thread. Returns the engine's metadata as JSON.
     std::variant<std::string, engine_error> load(const std::vector<std::string> & args);
+
+    // Marks the engine closing, so that loads and requests are refused from now on, and stops a running load and the
+    // in-flight requests. Returns the requests, which close() joins. Idempotent.
+    std::vector<std::shared_ptr<request_state>> begin_close();
 
     // Stops and frees everything: cancels a running load, stops requests, terminates the loop, joins those threads,
     // and frees the model and its contexts. Runs once, on the close thread or (at environment teardown) the main
@@ -125,9 +141,11 @@ std::variant<std::string, engine_error> engine_core::load(const std::vector<std:
         if (load_abort) {
             return load_aborted;
         }
+        const std::string context =
+            params.n_ctx == 0 ? "the model's training context size" : "context size " + std::to_string(params.n_ctx);
         return engine_error{500, "server_error",
-                            "failed to load model '" + params.model.path + "' with context size " +
-                                std::to_string(params.n_ctx) + " (llama.cpp's log has the details)"};
+                            "failed to load model '" + params.model.path + "' with " + context +
+                                " (llama.cpp's log has the details)"};
     }
     routes->update_meta(*ctx);
     std::string meta = meta_json(ctx->get_meta(), params);
@@ -138,21 +156,37 @@ std::variant<std::string, engine_error> engine_core::load(const std::vector<std:
         ctx.reset();
         return load_aborted;
     }
+    loop_thread = std::thread([this] {
+        try {
+            ctx->start_loop();
+        } catch (const std::exception & e) {
+            // waiting requests then fail instead of hanging
+            LOG_ERR("llama-cpp-wrapper: the engine loop failed: %s\n", e.what());
+            ctx->terminate();
+        }
+    });
     state = engine_state::ready;
-    loop_thread = std::thread([this] { ctx->start_loop(); });
     return meta;
 }
 
+std::vector<std::shared_ptr<request_state>> engine_core::begin_close() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (state != engine_state::closed) {
+        state = engine_state::closing;
+    }
+    load_abort = true;
+    for (auto & request : requests) {
+        request->engine_closing = true;
+        request->stop = true;
+    }
+    return requests;
+}
+
 void engine_core::close() {
-    std::vector<std::shared_ptr<request_state>> stopping;
+    std::vector<std::shared_ptr<request_state>> stopping = begin_close();
     {
         std::lock_guard<std::mutex> lock(mutex);
-        state = engine_state::closing;
-        load_abort = true;
-        for (auto & request : requests) {
-            request->stop = true;
-        }
-        stopping.swap(requests);
+        requests.clear();
     }
     if (load_thread.joinable()) {
         load_thread.join();
@@ -161,7 +195,9 @@ void engine_core::close() {
         ctx->terminate(); // ends the loop, and makes every waiting request fail promptly
     }
     for (auto & request : stopping) {
-        request->thread.join();
+        if (request->thread.joinable()) {
+            request->thread.join();
+        }
     }
     if (loop_thread.joinable()) {
         loop_thread.join();
@@ -319,16 +355,28 @@ void start_close(Napi::Env env, const std::shared_ptr<engine_core> & core) {
         return;
     }
     core->close_started = true;
+    // refuse new loads and requests right away, not only once the close thread runs
+    core->begin_close();
     auto tsfn = close_tsfn::New(env, "llama-cpp-wrapper close", 0, 1, new close_context{core},
                                 [](Napi::Env, void *, close_context * context) { delete context; });
-    core->close_thread = std::thread([core = core.get(), tsfn]() mutable {
+    try {
+        core->close_thread = std::thread([core = core.get(), tsfn]() mutable {
+            core->close();
+            auto done = std::make_unique<int>(0);
+            if (tsfn.BlockingCall(done.get()) == napi_ok) {
+                done.release();
+            }
+            tsfn.Release();
+        });
+    } catch (const std::system_error &) {
+        // no thread to spare: close on this one, then deliver the result as the close thread would
         core->close();
         auto done = std::make_unique<int>(0);
         if (tsfn.BlockingCall(done.get()) == napi_ok) {
             done.release();
         }
         tsfn.Release();
-    });
+    }
 }
 
 // Closes every engine of an environment that's shutting down, synchronously; its event loop no longer runs.
@@ -398,6 +446,10 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
         auto deferred = Napi::Promise::Deferred::New(env);
         {
             std::lock_guard<std::mutex> lock(core->mutex);
+            if (core->state == engine_state::closing || core->state == engine_state::closed) {
+                deferred.Reject(make_error(env, {503, "unavailable_error", "the engine is closed"}));
+                return deferred.Promise();
+            }
             if (core->state != engine_state::created) {
                 deferred.Reject(make_error(env, {500, "server_error", "load() can only be called once"}));
                 return deferred.Promise();
@@ -407,7 +459,7 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
         auto * context = new load_context{deferred, Napi::Persistent(info.This().As<Napi::Object>())};
         auto tsfn = load_tsfn::New(env, "llama-cpp-wrapper load", 0, 1, context,
                                    [](Napi::Env, void *, load_context * context) { delete context; });
-        core->load_thread = std::thread([core = core.get(), tsfn, args = std::move(args)]() mutable {
+        auto run = [core = core.get(), tsfn, args = std::move(args)]() mutable {
             load_result result;
             try {
                 result = core->load(args);
@@ -425,7 +477,17 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
                 data.release();
             }
             tsfn.Release();
-        });
+        };
+        try {
+            core->load_thread = std::thread(std::move(run));
+        } catch (const std::system_error & e) {
+            {
+                std::lock_guard<std::mutex> lock(core->mutex);
+                core->state = engine_state::failed;
+            }
+            deferred.Reject(make_error(env, {500, "server_error", std::string("cannot start a thread: ") + e.what()}));
+            tsfn.Release();
+        }
         return deferred.Promise();
     }
 
@@ -479,24 +541,41 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
             }
             auto tsfn = request_tsfn::New(env, "llama-cpp-wrapper request", 0, 1, context,
                                           [](Napi::Env, void *, request_context * context) { delete context; });
-            requests.push_back(request);
-            request->thread =
-                std::thread([core = core.get(), request, tsfn, handler, body = std::move(body)]() mutable {
+            try {
+                request->thread = std::thread([core = core.get(), request, tsfn, handler,
+                                               body = std::move(body)]() mutable {
                     const std::function<bool()> should_stop = [&request] { return request->stop.load(); };
-                    route_response response =
-                        run_route(*core->routes, handler, body, should_stop, [&](std::string && chunk) {
-                            if (!post_event(tsfn, std::make_unique<request_event>(
-                                                      request_event{false, std::move(chunk), {}}))) {
-                                request->stop = true;
-                            }
-                        });
-                    post_event(tsfn, std::make_unique<request_event>(request_event{true, "", std::move(response)}));
+                    try {
+                        route_response response =
+                            run_route(*core->routes, handler, body, should_stop, [&](std::string && chunk) {
+                                if (!post_event(tsfn, std::make_unique<request_event>(
+                                                          request_event{false, std::move(chunk), {}}))) {
+                                    request->stop = true;
+                                }
+                            });
+                        if (request->stop) {
+                            response = stopped_response(*request);
+                        }
+                        post_event(tsfn, std::make_unique<request_event>(request_event{true, "", std::move(response)}));
+                    } catch (const std::exception & e) {
+                        LOG_ERR("llama-cpp-wrapper: request failed: %s\n", e.what());
+                    }
                     tsfn.Release();
                     request->done = true;
                 });
+            } catch (const std::system_error & e) {
+                deferred.Reject(
+                    make_error(env, {500, "server_error", std::string("cannot start a thread: ") + e.what()}));
+                tsfn.Release();
+                return handle;
+            }
+            // published only once its thread runs, so close() always has a thread to join
+            requests.push_back(request);
         }
         for (auto & request : finished) {
-            request->thread.join();
+            if (request->thread.joinable()) {
+                request->thread.join();
+            }
         }
         return handle;
     }

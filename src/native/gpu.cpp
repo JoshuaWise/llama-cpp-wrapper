@@ -29,6 +29,12 @@ std::optional<std::string> gpu_unavailable_reason() {
     return reason;
 }
 
+// Whether a device is a GPU (discrete or integrated); CPU and accelerator (e.g. BLAS) devices compute on the CPU.
+static bool is_gpu(ggml_backend_dev_t dev) {
+    const auto type = ggml_backend_dev_type(dev);
+    return type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+}
+
 // Whether a tensor buffer type override places tensors in CPU memory.
 static bool is_cpu_override(const llama_model_tensor_buft_override & o) {
     if (o.buft == nullptr) {
@@ -54,8 +60,8 @@ enforce_model_placement(int32_t & n_gpu_layers, const std::vector<ggml_backend_d
         return "--device none would run " + what + " on the CPU";
     }
     for (ggml_backend_dev_t dev : devices) {
-        if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            return std::string("device ") + ggml_backend_dev_name(dev) + " is a CPU device";
+        if (dev != nullptr && !is_gpu(dev)) {
+            return std::string("device ") + ggml_backend_dev_name(dev) + " isn't a GPU";
         }
     }
     for (const auto & o : overrides) {
@@ -86,9 +92,8 @@ std::optional<std::string> enforce_gpu_placement(common_params & params) {
     if (!params.mmproj_use_gpu) {
         return std::string("--no-mmproj-offload would run the multimodal projector on the CPU");
     }
-    if (params.mmproj_device != nullptr &&
-        ggml_backend_dev_type(params.mmproj_device) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-        return std::string("the multimodal projector's device is a CPU device");
+    if (params.mmproj_device != nullptr && !is_gpu(params.mmproj_device)) {
+        return std::string("the multimodal projector's device isn't a GPU");
     }
     if (params.moe_cache_cpu_share > 0.0f) {
         return std::string("--moe-cache-cpu-share would compute MoE experts on the CPU");
