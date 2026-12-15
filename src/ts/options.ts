@@ -68,7 +68,8 @@ export function engineArgs(options: EngineOptions): string[] {
 		flag('--rope-scale', options.ropeScaling.factor);
 		flag('--yarn-orig-ctx', options.ropeScaling.originalContextSize);
 	}
-	if (options.overrideKv?.length) flag('--override-kv', options.overrideKv.join(','));
+	if (options.overrideKv?.length)
+		flag('--override-kv', options.overrideKv.map(csvField).join(','));
 	flag('--ctx-checkpoints', options.contextCheckpoints);
 	flag('--checkpoint-min-step', options.checkpointMinStep);
 	flag('--reasoning-budget', options.reasoningBudget);
@@ -77,4 +78,9 @@ export function engineArgs(options: EngineOptions): string[] {
 		flag('--chat-template-kwargs', JSON.stringify(options.chatTemplateKwargs));
 	args.push(...(options.args ?? []));
 	return args;
+}
+
+// Quotes one item of a comma-separated flag value, so a comma inside it survives llama.cpp's CSV parsing.
+function csvField(value: string): string {
+	return `"${value.replaceAll('"', '""')}"`;
 }

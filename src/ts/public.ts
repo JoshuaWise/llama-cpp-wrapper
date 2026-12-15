@@ -5,6 +5,6 @@ export {
 	LlamaCppError,
 	NoGpuError,
 } from './errors';
-export type { Engine, RequestOptions } from './engine';
+export type { Engine, RawRequestOptions, RequestOptions } from './engine';
 export type { EngineOptions } from './options';
 export type * from './types';

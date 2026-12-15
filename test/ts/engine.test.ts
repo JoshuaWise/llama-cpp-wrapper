@@ -131,6 +131,15 @@ describe('loadEngine', () => {
 		expect(native.closes).toBe(1);
 	});
 
+	it('closes an engine whose load finished as the signal fired', async () => {
+		const native = new FakeNative();
+		const controller = new AbortController();
+		const loading = loadEngine(() => native, {}, controller.signal);
+		controller.abort();
+		await expect(loading).rejects.toBeInstanceOf(AbortError);
+		expect(native.closes).toBe(1);
+	});
+
 	it('rejects at once for an already-aborted signal', async () => {
 		let created = false;
 		const signal = AbortSignal.abort();
@@ -236,6 +245,40 @@ describe('Engine.chat', () => {
 			engine.chat({ messages: [] }, { signal: AbortSignal.abort() })
 		).rejects.toBeInstanceOf(AbortError);
 		expect(native.calls).toHaveLength(0);
+	});
+
+	it('stops calling onChunk once the signal fires', async () => {
+		const native = new FakeNative();
+		native.request = (_route, _body, onChunk) => {
+			const delivered = Promise.resolve().then(() => {
+				onChunk?.(delta({ content: 'a' }));
+				onChunk?.(delta({ content: 'b' }));
+			});
+			return {
+				promise: delivered.then(() => ({
+					status: 499,
+					body: '{"error":{"code":499,"message":"x","type":"abort"}}',
+				})),
+				cancel: () => {},
+			};
+		};
+		const engine = await engineWith(native);
+		const controller = new AbortController();
+		const seen: unknown[] = [];
+		const chatting = engine.chat(
+			{ messages: [] },
+			{
+				signal: controller.signal,
+				onChunk: (c) => {
+					seen.push(c);
+					controller.abort();
+				},
+			}
+		);
+		await expect(chatting).rejects.toMatchObject({
+			partial: { parts: [{ type: 'content', text: 'ab' }] },
+		});
+		expect(seen).toHaveLength(1);
 	});
 
 	it('keeps a result that finished before the signal fired', async () => {
@@ -442,6 +485,13 @@ describe('Engine helpers', () => {
 			)
 		).rejects.toMatchObject({ message: 'parse failed', type: 'server_error' });
 		expect(chunks).toHaveLength(1);
+	});
+
+	it('send an empty object for a request() without a body', async () => {
+		const native = new FakeNative();
+		const engine = await engineWith(native);
+		await engine.request('props', undefined);
+		expect(native.calls[0]).toEqual({ route: 'props', body: {} });
 	});
 
 	it('settle in-flight requests before close() resolves', async () => {

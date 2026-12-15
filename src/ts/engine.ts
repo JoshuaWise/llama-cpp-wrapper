@@ -32,6 +32,12 @@ export interface RequestOptions {
 	readonly onChunk?: (chunk: ChatCompletionChunk) => void;
 }
 
+// Options of a raw request(), whose streamed chunks have the route's own shape.
+export interface RawRequestOptions {
+	readonly signal?: AbortSignal;
+	readonly onChunk?: (chunk: unknown) => void;
+}
+
 interface RouteResponse {
 	readonly status: number;
 	readonly body: string;
@@ -95,7 +101,8 @@ export class Engine {
 						continue;
 					}
 					accumulator.add(chunk);
-					options.onChunk?.(chunk);
+					// chunks already on their way when the signal fired still count toward `partial`
+					if (!options.signal?.aborted) options.onChunk?.(chunk);
 				}
 			}
 		);
@@ -136,6 +143,7 @@ export class Engine {
 		return result.prompt;
 	}
 
+	// The model's tokens for `text`; addSpecial adds BOS/EOS as the model wants, parseSpecial reads special tokens.
 	async tokenize(
 		text: string,
 		options: { readonly addSpecial: boolean; readonly parseSpecial: boolean }
@@ -151,6 +159,7 @@ export class Engine {
 		return result.tokens;
 	}
 
+	// The text of `tokens`.
 	async detokenize(tokens: ReadonlyArray<number>): Promise<string> {
 		const result: { content: string } = this.parse(
 			await this.run('detokenize', { tokens }, undefined)
@@ -191,19 +200,19 @@ export class Engine {
 	async request(
 		route: RouteName,
 		body: unknown,
-		options: RequestOptions = {}
+		options: RawRequestOptions = {}
 	): Promise<unknown> {
 		const parser = new SseParser();
 		let streamError: LlamaCppError | null = null;
 		const response = await this.run(route, body, options.signal, (text) => {
 			for (const data of parser.push(text)) {
 				if (data === '[DONE]') continue;
-				const chunk: ChatCompletionChunk & { error?: unknown } = JSON.parse(data);
-				if (chunk.error !== undefined) {
+				const chunk: unknown = JSON.parse(data);
+				if (typeof chunk === 'object' && chunk !== null && 'error' in chunk) {
 					streamError = errorFromJson(chunk, 500);
 					continue;
 				}
-				options.onChunk?.(chunk);
+				if (!options.signal?.aborted) options.onChunk?.(chunk);
 			}
 		});
 		if (response.aborted) throw new AbortError(undefined);
@@ -234,7 +243,7 @@ export class Engine {
 		};
 		const request = this.native.request(
 			route,
-			JSON.stringify(body),
+			JSON.stringify(body ?? {}),
 			onChunk
 				&& ((chunk) => {
 					if (handler.failed) return;
@@ -291,6 +300,8 @@ export async function loadEngine(
 	signal?.addEventListener('abort', abort);
 	try {
 		const meta = JSON.parse(await native.load(engineArgs(options)));
+		// a load that finished as the signal fired isn't wanted any more
+		if (signal?.aborted) throw new AbortError(undefined);
 		return new Engine(native, {
 			contextSize: meta.context_size,
 			slots: meta.slots,
