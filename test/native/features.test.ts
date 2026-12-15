@@ -313,50 +313,58 @@ describe('chat with Qwen3', () => {
 
 describe('prefix reuse on a hybrid model (LFM2)', () => {
 	it('rolls back to a context checkpoint at a message boundary', async () => {
-		const engine = await loadEngine({
-			model: models.lfm2,
-			contextSize: 4096,
-			parallel: 1,
-			args: quiet,
-		});
-		try {
-			const messages: ChatMessage[] = [
-				{ role: 'system', content: 'You are a helpful assistant.' },
-			];
-			for (let turn = 0; turn < 3; turn++) {
-				messages.push({
-					role: 'user',
-					content: `Tell me one short fact about the number ${turn * 7}.`,
-				});
-				const result = await engine.chat({
+		// three turns, then the last answer edited: only a checkpoint at or before that message can be reused
+		const editedConversation = async (contextCheckpoints: number | undefined) => {
+			const engine = await loadEngine({
+				model: models.lfm2,
+				contextSize: 4096,
+				parallel: 1,
+				contextCheckpoints,
+				args: quiet,
+			});
+			try {
+				const messages: ChatMessage[] = [
+					{ role: 'system', content: 'You are a helpful assistant.' },
+				];
+				for (let turn = 0; turn < 3; turn++) {
+					messages.push({
+						role: 'user',
+						content: `Tell me one short fact about the number ${turn * 7}.`,
+					});
+					const result = await engine.chat({
+						messages,
+						max_tokens: 24,
+						temperature: 0,
+						id_slot: 0,
+					});
+					messages.push({
+						role: 'assistant',
+						content: text(result.parts, 'content'),
+					});
+				}
+				messages[messages.length - 1] = {
+					role: 'assistant',
+					content: 'An edited answer.',
+				};
+				messages.push({ role: 'user', content: 'One more fact, please.' });
+				return await engine.chat({
 					messages,
-					max_tokens: 24,
+					max_tokens: 4,
 					temperature: 0,
 					id_slot: 0,
 				});
-				messages.push({
-					role: 'assistant',
-					content: text(result.parts, 'content'),
-				});
+			} finally {
+				await engine.close();
 			}
-			// edit the last answer: only a checkpoint at or before that message can be reused
-			messages[messages.length - 1] = {
-				role: 'assistant',
-				content: 'An edited answer.',
-			};
-			messages.push({ role: 'user', content: 'One more fact, please.' });
-			const result = await engine.chat({
-				messages,
-				max_tokens: 4,
-				temperature: 0,
-				id_slot: 0,
-			});
-			const promptTokens = result.usage?.prompt_tokens ?? 0;
-			expect(result.timings?.cache_n).toBeGreaterThan(promptTokens / 2);
-			expect(result.timings?.prompt_n).toBeLessThan(promptTokens / 2);
-		} finally {
-			await engine.close();
-		}
+		};
+		const result = await editedConversation(undefined);
+		const promptTokens = result.usage?.prompt_tokens ?? 0;
+		expect(result.timings?.cache_n).toBeGreaterThan(promptTokens / 2);
+		expect(result.timings?.prompt_n).toBeLessThan(promptTokens / 2);
+
+		// without checkpoints, a recurrent state can't be rolled back: the whole prompt is evaluated again
+		const withoutCheckpoints = await editedConversation(0);
+		expect(withoutCheckpoints.timings?.cache_n).toBe(0);
 	});
 });
 
@@ -494,6 +502,17 @@ describe('video without ffmpeg (SmolVLM)', () => {
 });
 
 describe('load options', () => {
+	it('passes the KV cache type to llama.cpp', async () => {
+		await expect(
+			loadEngine({
+				model: models.stories,
+				contextSize: 128,
+				cacheTypeK: 'bogus',
+				args: quiet,
+			})
+		).rejects.toMatchObject({ type: 'invalid_request_error' });
+	});
+
 	it('loads with a quantized KV cache', async () => {
 		const engine = await loadEngine({
 			model: models.qwen3,
@@ -584,18 +603,26 @@ describe('slots', () => {
 		try {
 			expect(engine.meta.slots).toBe(2);
 			expect(engine.meta.contextSize).toBe(128);
+			// which request each streamed chunk belongs to, in arrival order
+			const order: number[] = [];
 			const results = await Promise.all(
-				['Once upon a time', 'The little dog'].map((prompt) =>
-					engine.chat({
-						messages: [{ role: 'user', content: prompt }],
-						max_tokens: 10,
-						ignore_eos: true,
-						temperature: 0,
-					})
+				['Once upon a time', 'The little dog'].map((prompt, i) =>
+					engine.chat(
+						{
+							messages: [{ role: 'user', content: prompt }],
+							max_tokens: 10,
+							ignore_eos: true,
+							temperature: 0,
+						},
+						{ onChunk: () => order.push(i) }
+					)
 				)
 			);
 			for (const result of results)
 				expect(result.usage?.completion_tokens).toBe(10);
+			// both generated at once: each request's chunks started before the other's ended
+			expect(order.indexOf(1)).toBeLessThan(order.lastIndexOf(0));
+			expect(order.indexOf(0)).toBeLessThan(order.lastIndexOf(1));
 
 			// each slot's budget is its own share of the context
 			await expect(
