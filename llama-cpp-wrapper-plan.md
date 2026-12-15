@@ -312,6 +312,7 @@ The published package is one npm package containing compiled JS, type declaratio
 6. `--fit` demotes llama.cpp's logs through a thread-local scope in `common_log_default_callback` instead of temporarily swapping the process-global logger, which crashed when two models were loading at once. (An embedder with its own logger then sees fit's logs undemoted; llama.cpp's own tools all use the default callback.)
 7. Chat-template date formatting uses `localtime_r`/`localtime_s` instead of `std::localtime`, whose shared buffer is raced on when templates are applied on several threads (found with TSan).
 8. The log verbosity threshold is an atomic, since argument parsing sets it while other engines' threads read it on every log call (found with TSan).
+9. `server_queue::start_loop()` sets its idle timer under the queue's mutex, since a request can be posted from another thread before the loop starts (found with TSan).
 
 Anything else Phase 0 uncovers (e.g. process-global state in `server-context` that breaks multiple engines per process) gets the same treatment: patch upstream, carry it temporarily, delete it when upstream lands.
 
