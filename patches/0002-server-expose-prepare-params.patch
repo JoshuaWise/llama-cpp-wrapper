@@ -1,0 +1,123 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 5fddbbf..fbc7b0b 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5308,6 +5308,50 @@ struct server_res_generator : server_res_spipe {
+     }
+ };
+ 
++void server_context_prepare_params(common_params & params, bool is_router) {
++    if (!is_router) {
++        // validate batch size for embeddings
++        // embeddings require all tokens to be processed in a single ubatch
++        // see https://github.com/ggml-org/llama.cpp/issues/12836
++        if (params.embedding && params.n_batch > params.n_ubatch) {
++            SRV_WRN("embeddings enabled with n_batch (%d) > n_ubatch (%d)\n", params.n_batch, params.n_ubatch);
++            SRV_WRN("setting n_batch = n_ubatch = %d to avoid assertion failure\n", params.n_ubatch);
++            params.n_batch = params.n_ubatch;
++        }
++
++        // TODO @ngxson : fix this after the refactoring of the mtmd_encode interface, so the slots can run in parallel
++        if (params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
++            SRV_WRN("%s", "encoder-decoder model, using n_parallel = 1\n");
++            params.n_parallel = 1;
++        }
++
++        if (params.n_parallel < 0) {
++            SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
++
++            params.n_parallel = 4;
++            params.kv_unified = true;
++        }
++    }
++
++    // size the KV pool from --kv-unified-per-slot, unless the user pinned it with -c
++    // or with -c 0 for max context
++    const bool ctx_pool_auto_sized = params.kv_unified_per_slot > 0 &&
++                                     params.n_ctx == 0 &&
++                                     (uint32_t) params.fit_params_min_ctx != UINT32_MAX;
++
++    if (ctx_pool_auto_sized) {
++        params.n_ctx = params.n_parallel * params.kv_unified_per_slot;
++        SRV_INF("--kv-unified-per-slot: sizing KV pool to n_parallel * kv_unified_per_slot = %d * %d = %d\n", params.n_parallel,
++                params.kv_unified_per_slot, params.n_ctx);
++    }
++
++    // for consistency between server router mode and single-model mode, we set the same model name as alias
++    auto model_name = params.model.get_name();
++    if (params.model_alias.empty() && !model_name.empty()) {
++        params.model_alias.insert(model_name);
++    }
++}
++
+ void server_context::set_state_callback(server_state_callback_t callback) {
+     impl->callback_state = std::move(callback);
+ }
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+index 25b8e23..74d9036 100644
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -62,6 +62,10 @@ struct server_context_meta {
+ 
+ using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
+ 
++// adjust parsed params the way llama-server does before loading a model (auto n_parallel, embeddings batch size,
++// KV pool sizing, model alias); hosts that embed server_context call this before load_model()
++void server_context_prepare_params(common_params & params, bool is_router = false);
++
+ struct server_context {
+     std::unique_ptr<server_context_impl> impl;
+ 
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index 73762dd..2668dee 100644
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -134,47 +134,7 @@ static bool server_prepare_params(common_params & params, server_role_type role_
+         return false;
+     }
+ 
+-    if (role_type != SERVER_ROLE_ROUTER) {
+-        // validate batch size for embeddings
+-        // embeddings require all tokens to be processed in a single ubatch
+-        // see https://github.com/ggml-org/llama.cpp/issues/12836
+-        if (params.embedding && params.n_batch > params.n_ubatch) {
+-            SRV_WRN("embeddings enabled with n_batch (%d) > n_ubatch (%d)\n", params.n_batch, params.n_ubatch);
+-            SRV_WRN("setting n_batch = n_ubatch = %d to avoid assertion failure\n", params.n_ubatch);
+-            params.n_batch = params.n_ubatch;
+-        }
+-
+-        // TODO @ngxson : fix this after the refactoring of the mtmd_encode interface, so the slots can run in parallel
+-        if (params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
+-            SRV_WRN("%s", "encoder-decoder model, using n_parallel = 1\n");
+-            params.n_parallel = 1;
+-        }
+-
+-        if (params.n_parallel < 0) {
+-            SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
+-
+-            params.n_parallel = 4;
+-            params.kv_unified = true;
+-        }
+-    }
+-
+-    // size the KV pool from --kv-unified-per-slot, unless the user pinned it with -c
+-    // or with -c 0 for max context
+-    const bool ctx_pool_auto_sized = params.kv_unified_per_slot > 0 &&
+-                                     params.n_ctx == 0 &&
+-                                     (uint32_t) params.fit_params_min_ctx != UINT32_MAX;
+-
+-    if (ctx_pool_auto_sized) {
+-        params.n_ctx = params.n_parallel * params.kv_unified_per_slot;
+-        SRV_INF("--kv-unified-per-slot: sizing KV pool to n_parallel * kv_unified_per_slot = %d * %d = %d\n", params.n_parallel,
+-                params.kv_unified_per_slot, params.n_ctx);
+-    }
+-
+-    // for consistency between server router mode and single-model mode, we set the same model name as alias
+-    auto model_name = params.model.get_name();
+-    if (params.model_alias.empty() && !model_name.empty()) {
+-        params.model_alias.insert(model_name);
+-    }
++    server_context_prepare_params(params, role_type == SERVER_ROLE_ROUTER);
+ 
+     // check early, so a missing llama-connect fails-fast
+     if (params.server_connect) {

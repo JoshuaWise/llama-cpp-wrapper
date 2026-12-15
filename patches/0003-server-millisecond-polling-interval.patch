@@ -1,0 +1,128 @@
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 108134b..8d79885 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -462,7 +462,11 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
+ }
+ 
+ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout) {
+-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
++    return recv_with_timeout(id_tasks, std::chrono::milliseconds(std::chrono::seconds(timeout)));
++}
++
++server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, std::chrono::milliseconds timeout) {
++    const auto deadline = std::chrono::steady_clock::now() + timeout;
+     while (true) {
+         std::unique_lock<std::mutex> lock(mutex_results);
+ 
+@@ -566,7 +570,7 @@ bool server_response_reader::has_next() const {
+ // note: if one error is received, it will stop further processing and return error result
+ server_task_result_ptr server_response_reader::next(const std::function<bool()> & should_stop) {
+     while (true) {
+-        server_task_result_ptr result = queue_results.recv_with_timeout(id_tasks, polling_interval_seconds);
++        server_task_result_ptr result = queue_results.recv_with_timeout(id_tasks, polling_interval);
+         if (result == nullptr) {
+             // timeout, check stop condition
+             if (should_stop()) {
+diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
+index 3d4c77c..1e5d89a 100644
+--- a/tools/server/server-queue.h
++++ b/tools/server/server-queue.h
+@@ -2,6 +2,7 @@
+ 
+ #include "server-task.h"
+ 
++#include <chrono>
+ #include <condition_variable>
+ #include <deque>
+ #include <exception>
+@@ -188,6 +189,7 @@ public:
+     // same as recv(), but have timeout in seconds
+     // if timeout is reached, nullptr is returned
+     server_task_result_ptr recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout);
++    server_task_result_ptr recv_with_timeout(const std::unordered_set<int> & id_tasks, std::chrono::milliseconds timeout);
+ 
+     // single-task version of recv()
+     server_task_result_ptr recv(int id_task);
+@@ -212,15 +214,15 @@ struct server_response_reader {
+     server_response & queue_results;
+     size_t received_count = 0;
+     bool cancelled = false;
+-    int polling_interval_seconds;
++    std::chrono::milliseconds polling_interval;
+ 
+     // tracking generation state and partial tool calls
+     // only used by streaming completions
+     std::vector<task_result_state> states;
+ 
+-    // should_stop function will be called each polling_interval_seconds
+-    server_response_reader(server_queue & queue_tasks, server_response & queue_results, int polling_interval_seconds)
+-        : queue_tasks(queue_tasks), queue_results(queue_results), polling_interval_seconds(polling_interval_seconds) {}
++    // should_stop function will be called each polling_interval
++    server_response_reader(server_queue & queue_tasks, server_response & queue_results, std::chrono::milliseconds polling_interval)
++        : queue_tasks(queue_tasks), queue_results(queue_results), polling_interval(polling_interval) {}
+     ~server_response_reader() {
+         stop();
+     }
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -45,7 +45,8 @@
+ #include <windows.h>
+ #endif
+ 
+-constexpr int HTTP_POLLING_SECONDS = 1;
++// how often a waiting request checks whether its client has gone away (and cancels its tasks)
++constexpr std::chrono::milliseconds HTTP_POLLING_INTERVAL{50};
+ 
+ static common_speculative_output_limits server_output_limits(const common_params & params) {
+     if (!params.mmproj.path.empty()) {
+@@ -5077,7 +5078,7 @@
+     }
+ 
+     server_response_reader get_response_reader() {
+-        return server_response_reader(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
++        return server_response_reader(queue_tasks, queue_results, HTTP_POLLING_INTERVAL);
+     }
+ 
+     //
+@@ -5285,7 +5286,7 @@
+     server_response_reader rd;
+     server_queue * queue_awake = nullptr; // set while this response keeps the server awake
+     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
+-            : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
++            : rd(queue_tasks, queue_results, HTTP_POLLING_INTERVAL) {
+         // fast path in case sleeping is disabled
+         bypass_sleep |= sleep_idle_seconds < 0;
+         if (!bypass_sleep) {
+@@ -6301,7 +6302,7 @@
+         };
+ 
+         auto post_control = [&](server_control_action action, std::vector<float> && audio) {
+-            server_response_reader ctl(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
++            server_response_reader ctl(queue_tasks, queue_results, HTTP_POLLING_INTERVAL);
+             server_task task(SERVER_TASK_TYPE_CONTROL);
+             task.id                     = ctl.get_new_id();
+             task.params.control_action  = action;
+diff --git a/tools/server/server-realtime.cpp b/tools/server/server-realtime.cpp
+index f058427..40aa7ab 100644
+--- a/tools/server/server-realtime.cpp
++++ b/tools/server/server-realtime.cpp
+@@ -250,7 +250,7 @@ struct realtime_conversation {
+ 
+     bool control(server_control_action action, std::string text = {}, std::vector<float> audio = {},
+                  server_control_response response = {}) {
+-        server_response_reader ctl(deps.queue_tasks, deps.queue_results, 1);
++        server_response_reader ctl(deps.queue_tasks, deps.queue_results, std::chrono::seconds(1));
+         server_task task(SERVER_TASK_TYPE_CONTROL);
+         task.id                       = ctl.get_new_id();
+         task.params.control_action    = action;
+@@ -986,7 +986,7 @@ struct realtime_conversation {
+             return;
+         }
+ 
+-        server_response_reader rd(deps.queue_tasks, deps.queue_results, 1);
++        server_response_reader rd(deps.queue_tasks, deps.queue_results, std::chrono::seconds(1));
+         {
+             server_task task(SERVER_TASK_TYPE_REALTIME);
+             task.id                       = rd.get_new_id();

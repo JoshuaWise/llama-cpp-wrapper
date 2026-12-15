@@ -1,0 +1,50 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 84c4138..4fd8ccf 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1310,6 +1310,29 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
+     return true;
+ }
+ 
++bool common_params_parse_no_exit(int argc, char ** argv, common_params & params, llama_example ex, std::string & error) {
++    auto ctx_arg = common_params_parser_init(params, ex, nullptr);
++    const common_params params_org = ctx_arg.params; // the example can modify the default params
++
++    try {
++        if (!common_params_parse_ex(argc, argv, ctx_arg)) {
++            error = "failed to parse arguments";
++        } else if (ctx_arg.params.usage) {
++            error = "--help/--usage is not supported";
++        } else if (ctx_arg.params.completion) {
++            error = "--completion-bash is not supported";
++        } else {
++            params.lr.init();
++            return true;
++        }
++    } catch (const std::exception & ex) {
++        error = ex.what();
++    }
++
++    ctx_arg.params = params_org;
++    return false;
++}
++
+ static std::string list_builtin_chat_templates() {
+     std::vector<const char *> supported_tmpl;
+     int32_t res = llama_chat_builtin_templates(nullptr, 0);
+diff --git a/common/arg.h b/common/arg.h
+index 21c0924..e1432cb 100644
+--- a/common/arg.h
++++ b/common/arg.h
+@@ -128,6 +128,11 @@ struct common_params_context {
+ //       this is a side-effect that should be avoided
+ bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex, void(*print_usage)(int, char **) = nullptr);
+ 
++// same as common_params_parse, but never prints or exits the process, for hosts that embed llama.cpp
++// on failure, returns false, leaves params unchanged, and sets error
++// --help/--usage and --completion-bash are reported as errors
++bool common_params_parse_no_exit(int argc, char ** argv, common_params & params, llama_example ex, std::string & error);
++
+ // load all backends and print the list of available (non-CPU) devices to stdout
+ void common_print_available_devices();
+ 

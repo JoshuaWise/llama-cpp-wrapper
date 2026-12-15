@@ -161,7 +161,7 @@ llama-cpp-wrapper/
 
 - An engine is configured by an argv array, exactly as for `llama-server`, parsed with `LLAMA_EXAMPLE_SERVER` so every server/CLI flag is accepted.
 - `common_params_parse()` calls `exit()` on `--help`, `--completion-bash`, and on non-`invalid_argument` exceptions, which would kill the host process. The fix is an upstreamable patch exposing a non-exiting variant (returning an error string), rather than reimplementing the parse loop (which would lose env-var handling and post-processing such as MTP sidecar discovery).
-- A small denylist rejects flags that make no sense in-process before parsing: `--help`/`--usage`, `--version`, `--completion-bash`, `--list-devices` (exits), and download sources (`-hf`, `-hfd`, `-mu`, `--*-url`). The addon is built without HTTPS support, so models are always local files. Server networking flags (`--port`, `--host`, `--api-key`, …) are harmless and simply ignored.
+- A small denylist rejects flags that make no sense in-process before parsing: `--help`/`--usage`, `--version`, `--completion-bash`, `--list-devices`, `-cl`/`--cache-list` (exit), and download sources (`-hf`, `-hfd`, `-mu`, `--*-url`). The addon is built without HTTPS support, so models are always local files. Server networking flags (`--port`, `--host`, `--api-key`, …) are harmless and simply ignored.
 
 ### GPU-only enforcement (`gpu.cpp`)
 
@@ -302,6 +302,8 @@ The published package is one npm package containing compiled JS, type declaratio
 `patches/` holds patches applied to the submodule at build time. Each must be small, upstreamable, and submitted upstream when added; the goal is an empty directory. Expected at the start:
 
 1. A non-exiting `common_params_parse` variant (or exposing `common_params_parse_ex`), so bad arguments return an error instead of calling `exit()`.
+2. `server_context_prepare_params()`: the instance-side parameter adjustments that `llama-server` applies before loading a model, moved from `server.cpp` into `server-context` so embedders apply exactly the same ones.
+3. Sub-second polling in `server_response_reader` (50 ms instead of 1 s), so a cancelled request releases its slot within one micro-batch during prompt processing.
 
 Anything else Phase 0 uncovers (e.g. process-global state in `server-context` that breaks multiple engines per process) gets the same treatment: patch upstream, carry it temporarily, delete it when upstream lands.
 
@@ -318,7 +320,7 @@ The decision order, cheapest first:
 ## Testing
 
 - **TS unit tests** (no native): options → argv, SSE parsing, delta accumulation (including interleaved reasoning/content and partial tool-call fragments), error mapping.
-- **Native integration tests** with tiny GGUF models (cached in CI): load/close; chat (streaming and not); count tokens equals the prompt tokens the engine reports evaluating; tokenize/detokenize; completion with JSON schema and GBNF; embeddings; cancellation during prompt processing and generation; load cancellation; two engines at once; `-np 2` concurrent requests; every CPU-placement argument is rejected with `NoGpuError`. These tests need a real GPU, so they run on GitHub's macOS arm64 runners (Metal; Phase 1 confirms the runners expose a usable Metal device) and on a self-hosted Linux runner with a GPU (Vulkan). GitHub's GPU-less Linux runners only build, run the TS unit tests and packaging smoke tests, and check that loading fails loudly. There's deliberately no test-only CPU mode, because that would weaken the guarantee.
+- **Native integration tests** with tiny GGUF models (cached in CI): load/close; chat (streaming and not); count tokens equals the prompt tokens the engine reports evaluating; tokenize/detokenize; completion with JSON schema and GBNF; embeddings; cancellation during prompt processing and generation; load cancellation; two engines at once; `-np 2` concurrent requests; every CPU-placement argument is rejected with `NoGpuError`. These tests need a real GPU, so they run on GitHub's macOS arm64 runners (Metal; Phase 1 confirms the runners expose a usable Metal device) and on a self-hosted Linux runner with a GPU (Vulkan). GitHub's GPU-less Linux runners only build, run the TS unit tests and packaging smoke tests, and check that loading fails loudly. There's deliberately no test-only CPU mode, because that would weaken the guarantee. On a GPU-less Linux development machine, the integration tests can still run on Mesa's software Vulkan device (lavapipe) by setting llama.cpp's `GGML_VK_VISIBLE_DEVICES` to select it; that exercises the real Vulkan backend, slowly.
 - **Parity test:** for a fixed set of arguments and requests at a fixed seed, the addon's output tokens equal `llama-server`'s, built from the same submodule. This proves the bridge passes configuration and requests through unchanged.
 - **Lifecycle stress** under ASan/UBSan and TSan builds (`LLAMA_SANITIZE_*`): hundreds of load → generate → close cycles; close during prompt processing, generation, MTP drafting, and multimodal encoding; GC without close; process exit with live engines. RSS (and, on Metal, `recommendedMaxWorkingSetSize` usage) returns to baseline after close.
 - **Acceptance suite with real models** (manual, or a self-hosted runner with a GPU): Qwen3.5/3.6, Qwen4, Gemma 4, gpt-oss (Harmony), a hybrid model, an embedding model, a vision + audio model, and an MTP-capable model. Checks tool calls parse into structured calls, reasoning is separated from content, the budget message appears when the budget runs out, MTP drafts are accepted (acceptance rate > 0, speedup measured), multimodal inputs are understood, and prefix reuse on the hybrid model avoids re-evaluating history (via `timings.prompt_n`).
@@ -346,6 +348,26 @@ A throwaway C++ harness (no Node) linked against the submodule's `server-context
 - Confirm Qwen4 is supported in the pinned revision. The surveyed tree only has an experimental `qwen4exp` architecture; the pin must include Qwen4's final architecture and chat-format parser.
 
 Exit: a written note of results, the list of required upstream patches, and either confirmation of this architecture or the specific blocker.
+
+> **Status: implemented (awaiting review).**
+>
+> Results (pinned revision `b13298` / `4b6414f`, CPU build on linux-arm64; the spike was a throwaway harness and isn't kept):
+>
+> - **Architecture confirmed.** A harness that parses argv, constructs `server_routes`, calls `load_model()`, runs `start_loop()` on a thread, and invokes route handlers directly with `server_http_req { body, should_stop }` works with no HTTP code. 100 cycles of load → streamed chat → cancel mid-generation → cancel mid-prompt → `terminate()` → destroy ran cleanly (peak RSS 77 MB after 10 cycles, 93 MB after 100; Phase 5's sanitizer and memory-return checks must explain the growth). Two engines in one process ran concurrent chats correctly.
+> - **Process-global state.** The only file-static state on the request path is `server-stream.cpp`'s session manager, and it's used only when a request carries an `X-Conversation-Id` header. The bridge never sends headers, so it's never touched and its GC thread isn't needed.
+> - **`server_prepare_params` lives in `server.cpp`**, not in `server-context`, yet it applies adjustments every instance needs (auto `-np` → 4 unified slots, embedding batch = ubatch, encoder-decoder → 1 slot, `--kv-unified-per-slot` pool sizing, model alias). Patch 2 below moves it into `server-context`.
+> - **Cancellation latency.** Readers poll `should_stop` only when `recv_with_timeout` times out (`HTTP_POLLING_SECONDS = 1`); waking the condition variable doesn't help, because the loop re-waits until the deadline. Measured on a 4.4k-token prompt with 256-token micro-batches: unpatched, the handler returned 300–815 ms after the stop flag; with patch 3 (50 ms polling), 8–27 ms, and the slot was free for the next request within the current micro-batch. During generation every token wakes the reader, so cancellation there is already per-token.
+> - **Prefix reuse across chat → completion.** A `post_completions` request whose `prompt` is `post_apply_template`'s output (same `chat_template_kwargs`, same `id_slot`) reused 39 of 40 prompt tokens (one must always be evaluated), and its `json_schema` constrained output from the first token.
+> - **Token counting.** `post_chat_completions_tok` returned exactly the chat request's `usage.prompt_tokens`.
+> - **Hybrid checkpoints (LFM2-350M).** Consecutive turns re-evaluated only the new turn. After editing an earlier assistant message, the request rolled back to the checkpoint at that message boundary (reused 180 of 211 tokens); with `--ctx-checkpoints 0` it re-evaluated all 211.
+> - **Context limits.** With context shift off (the default), generation that reaches the end of the context stops with `finish_reason: "length"`; a prompt that doesn't fit fails with `exceed_context_size_error` carrying `n_prompt_tokens` and `n_ctx`. Handlers throw on malformed JSON (`llama-server` maps that in its HTTP-layer `ex_wrapper`), so the bridge must map exceptions the same way.
+> - **More exiting flags.** `-cl`/`--cache-list` also calls `exit()`; it joins the denylist.
+> - **Build number.** A shallow submodule checkout makes llama.cpp report build `b1`; the build passes `-DLLAMA_BUILD_NUMBER` from the submodule's tag.
+> - **Qwen4.** Neither `b13298` (the newest release) nor `master` has Qwen4's final architecture yet, only `qwen4exp`. This needs no code here: it arrives with the submodule bump that includes it.
+> - **Weight sharing (open question 1).** Can't be measured on Metal in this environment. Decision: (a) is the supported pattern (one engine, several `-np` slots, optionally `--kv-unified`); (b) works today wherever mmap sharing applies and is measured by the macOS acceptance run; (c) is deferred until a measured need exists.
+> - **Testing without a hardware GPU.** llama.cpp's Vulkan backend ignores CPU-type devices by default, but `GGML_VK_VISIBLE_DEVICES` selects devices explicitly, and a selected software device (Mesa's llvmpipe/lavapipe) then reports as a GPU. Native tests on GPU-less Linux machines set it to use lavapipe: everything still runs through the real Vulkan backend, and the package itself still has no CPU mode.
+>
+> Required upstream patches: (1) non-exiting `common_params_parse`; (2) `server_context_prepare_params()` exposed from `server-context`; (3) sub-second result polling in `server_response_reader`.
 
 ### Phase 1 — Package skeleton and build
 
