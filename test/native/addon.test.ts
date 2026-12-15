@@ -46,10 +46,16 @@ describe('native addon', () => {
 				encoding: 'utf8',
 			}).stdout.trim();
 		const head = git('rev-parse', 'HEAD');
-		// the release tag naming the commit (a pinned build fetches it), or b0 for any other commit
+		// the pinned tag at its commit, another release tag naming the commit, or b0 for any other commit
+		const pinned: unknown = JSON.parse(
+			fs.readFileSync('package.json', 'utf8')
+		).llamaCppTag;
 		const tag =
-			git('describe', '--tags', '--exact-match', '--match', 'b[0-9]*', 'HEAD')
-			|| 'b0';
+			typeof pinned === 'string'
+			&& git('rev-parse', '-q', '--verify', `${pinned}^{commit}`) === head
+				? pinned
+				: git('describe', '--tags', '--exact-match', '--match', 'b[0-9]*', 'HEAD')
+					|| 'b0';
 		expect(head).not.toBe('');
 		expect(llamaCppBuild).toBe(`${tag} (${head.slice(0, 7)})`);
 	});

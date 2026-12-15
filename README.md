@@ -15,7 +15,18 @@ const engine = await loadEngine({ model: 'Qwen3-8B-Q4_K_M.gguf', contextSize: 16
 try {
 	const result = await engine.chat({
 		messages: [{ role: 'user', content: 'What is the weather in Paris?' }],
-		tools: [{ type: 'function', function: { name: 'get_weather', parameters: { type: 'object', properties: { city: { type: 'string' } } } } }],
+		tools: [
+			{
+				type: 'function',
+				function: {
+					name: 'get_weather',
+					parameters: {
+						type: 'object',
+						properties: { city: { type: 'string' } },
+					},
+				},
+			},
+		],
 		temperature: 0.6,
 		max_tokens: 1024,
 	});
@@ -32,17 +43,17 @@ MTP speculative decoding is `speculative: { type: 'draft-mtp' }` for a model who
 
 An `Engine` has:
 
-| Method | Route | |
-| --- | --- | --- |
-| `chat(body, { signal, onChunk })` | `/v1/chat/completions` | Streams internally; returns reasoning and content parts in order, tool calls, finish reason, usage, timings. Aborting rejects with an `AbortError` whose `partial` holds the output so far. |
-| `complete(body, { signal })` | `/completion` | Raw prompt; with `json_schema` or `grammar` for constrained output. |
-| `countChatTokens(body)` | `/v1/chat/completions/input_tokens` | The exact prompt size of a chat request. |
-| `applyTemplate(body)` | `/apply-template` | The rendered chat prompt (continue it with `complete()` on the same `id_slot` to reuse the cached prefix). |
-| `tokenize(text, opts)`, `detokenize(tokens)` | `/tokenize`, `/detokenize` | |
-| `embed(inputs)` | `/v1/embeddings` | Normalized vectors (load with `embedding: true`). |
-| `endReasoning(id)` | `/control` | Ends an in-flight completion's reasoning (the request needs `reasoning_control: true`). |
-| `request(route, body, opts)` | any of the above, plus `/props` and `/slots` | The escape hatch, by route name (`'chat_completions'`, `'props'`, …): raw bodies in, parsed JSON out. |
-| `close()` | | Stops in-flight work and frees the model; resolves once memory is returned and every in-flight request has settled. Requests it stops reject with a `LlamaCppError` of type `unavailable_error`. |
+| Method                                       | Route                                        |                                                                                                                                                                                                  |
+| -------------------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `chat(body, { signal, onChunk })`            | `/v1/chat/completions`                       | Streams internally; returns reasoning and content parts in order, tool calls, finish reason, usage, timings. Aborting rejects with an `AbortError` whose `partial` holds the output so far.      |
+| `complete(body, { signal })`                 | `/completion`                                | Raw prompt; with `json_schema` or `grammar` for constrained output.                                                                                                                              |
+| `countChatTokens(body)`                      | `/v1/chat/completions/input_tokens`          | The exact prompt size of a chat request.                                                                                                                                                         |
+| `applyTemplate(body)`                        | `/apply-template`                            | The rendered chat prompt (continue it with `complete()` on the same `id_slot` to reuse the cached prefix).                                                                                       |
+| `tokenize(text, opts)`, `detokenize(tokens)` | `/tokenize`, `/detokenize`                   |                                                                                                                                                                                                  |
+| `embed(inputs)`                              | `/v1/embeddings`                             | Normalized vectors (load with `embedding: true`).                                                                                                                                                |
+| `endReasoning(id)`                           | `/control`                                   | Ends an in-flight completion's reasoning (the request needs `reasoning_control: true`).                                                                                                          |
+| `request(route, body, opts)`                 | any of the above, plus `/props` and `/slots` | The escape hatch, by route name (`'chat_completions'`, `'props'`, …): raw bodies in, parsed JSON out.                                                                                            |
+| `close()`                                    |                                              | Stops in-flight work and frees the model; resolves once memory is returned and every in-flight request has settled. Requests it stops reject with a `LlamaCppError` of type `unavailable_error`. |
 
 Errors are `LlamaCppError { status, type, message }` (llama-server's error types), with `ContextSizeExceededError { promptTokens, contextSize }` for prompts that don't fit and `NoGpuError` when an engine can't run entirely on a GPU.
 
@@ -94,11 +105,11 @@ Cheapest first:
 
 The addon links llama.cpp's `server-context` library, parses an engine's arguments with llama.cpp's own argument parser, and calls `server_routes` handlers directly with request bodies, streaming their output back through thread-safe functions. Each engine has a loop thread, and each request its own thread.
 
-The bridge depends on these llama.cpp internals (not the stable C API), confined to `src/native/engine.cpp`, `args.cpp`, `request.cpp`, `routes.cpp`, `gpu.cpp`, and `backend.cpp`:
+The bridge depends on these llama.cpp internals (not the stable C API), confined to `src/native/engine.cpp`, `args.cpp`, `request.cpp`, `routes.cpp`, `gpu.cpp`, `backend.cpp`, and `addon.cpp`:
 
 - `server_context::{load_model, start_loop, terminate, get_meta}`, `server_context_meta`, and `server_prepare_params()`
 - `server_routes`: its constructor, `update_meta()`, and the handler members (`server_http_context::handler_t`)
-- `server_http_req` / `server_http_res` (`next()`, `on_complete()`), `server_error`, `format_error_response()`, and `common_json_error`
+- `server_http_req` / `server_http_res` (`next()`, `on_complete()`), the `error_type` enum, `format_error_response()`, `json_value()`, `safe_json_to_str()`, and `common_json_error`
 - `common_params` (including the GPU placement fields `gpu.cpp` checks), `common_params_parse_no_exit()`, `common_init()`, and `llama_build_number()` / `llama_commit()`
 
 A nightly CI job builds against llama.cpp `master` (skipping patches master already has) and opens an issue when these change.

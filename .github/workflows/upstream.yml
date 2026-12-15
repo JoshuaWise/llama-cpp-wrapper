@@ -5,6 +5,11 @@ on:
     - cron: '0 6 * * *'
   workflow_dispatch:
 
+# bash -eo pipefail: a failing command in a pipeline fails the step
+defaults:
+  run:
+    shell: bash
+
 # the Vulkan headers release builds use (see release.yml)
 env:
   VULKAN_HEADERS: v1.4.371
@@ -73,7 +78,7 @@ jobs:
   # Keeps one pull request moving the submodule to the latest llama.cpp release tag. Creating pull requests needs the
   # repository setting "Allow GitHub Actions to create and approve pull requests". Pushes made with the workflow token
   # don't trigger other workflows, so CI is started on the branch explicitly. The branch is rebuilt for each new tag,
-  # unless someone else has pushed to it; closing the pull request without merging skips that tag.
+  # unless someone else has pushed to its open pull request; closing the pull request without merging skips that tag.
   release:
     runs-on: ubuntu-24.04
     concurrency: upstream-release
@@ -88,8 +93,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: true
-          # the whole history, to tell the bot's commits on the branch from anyone else's
+          # this repository's whole history, to tell the bot's commits on the branch from anyone else's; llama.cpp's
+          # (fetched shallowly below, only for a bump) isn't needed
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
@@ -99,26 +104,33 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          latest=$(git ls-remote --tags --refs https://github.com/ggml-org/llama.cpp 'b*' | sed 's|.*refs/tags/||' \
-            | grep -E '^b[0-9]+$' | sort -V | tail -1)
+          tags=$(git ls-remote --tags --refs https://github.com/ggml-org/llama.cpp 'b*')
+          latest=$(sed 's|.*refs/tags/||' <<< "$tags" | { grep -E '^b[0-9]+$' || true; } | sort -V | tail -1)
+          if [ -z "$latest" ]; then echo "::error::llama.cpp has no release tags"; exit 1; fi
           current=$(node -p 'require("./package.json").llamaCppTag')
           title="Bump llama.cpp to $latest"
           echo "tag=$latest" >> "$GITHUB_OUTPUT"
           # this repository's pull requests from the branch (not a fork's of the same name)
           prs() { gh pr list --head "$BRANCH" --state "$1" --json title,isCrossRepository \
             --jq '.[] | select(.isCrossRepository | not) | .title'; }
+          open=$(prs open)
+          closed=$(prs closed)
+          # commits someone else pushed to the branch of an open pull request (a stale branch is replaced)
           others=""
-          if git ls-remote --exit-code origin "refs/heads/$BRANCH" > /dev/null; then
-            others=$(git log "origin/main..origin/$BRANCH" --format=%an | grep -vx "$BOT" || true)
+          if [ -n "$open" ] && git rev-parse -q --verify "origin/$BRANCH" > /dev/null; then
+            others=$(git log "origin/main..origin/$BRANCH" --format=%an | { grep -vx "$BOT" || true; } | sort -u)
           fi
           if [ "$latest" = "$current" ]; then
             echo "already at $latest"
-          elif prs open | grep -qxF "$title"; then
+            for issue in $(gh issue list --label bump-failed --state open --json number --jq '.[].number'); do
+              gh issue close "$issue" --comment "llama.cpp is at $latest now."
+            done
+          elif grep -qxF "$title" <<< "$open"; then
             echo "the open pull request proposes $latest already"
-          elif prs closed | grep -qxF "$title"; then
+          elif grep -qxF "$title" <<< "$closed"; then
             echo "::notice::a pull request for $latest was closed without merging; skipping it"
           elif [ -n "$others" ]; then
-            echo "::notice::$BRANCH has commits by others ($(echo $others | tr '\n' ' ')); not replacing it with $latest"
+            echo "::notice::$BRANCH has commits by others ($(tr '\n' ' ' <<< "$others")); not replacing it with $latest"
           else
             echo "newer=true" >> "$GITHUB_OUTPUT"
           fi
@@ -130,6 +142,8 @@ jobs:
           git clone --depth=1 --branch "$VULKAN_HEADERS" https://github.com/KhronosGroup/Vulkan-Headers /tmp/vulkan-headers
           cmake -S /tmp/vulkan-headers -B /tmp/vulkan-headers/build -DCMAKE_INSTALL_PREFIX=/usr/local
           sudo cmake --install /tmp/vulkan-headers/build
+      - if: steps.latest.outputs.newer == 'true'
+        run: git submodule update --init --depth=1
       - if: steps.latest.outputs.newer == 'true'
         run: npm ci
       - if: steps.latest.outputs.newer == 'true'

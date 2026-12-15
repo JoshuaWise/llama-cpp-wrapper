@@ -24,7 +24,8 @@ describe('patches.mjs', () => {
 		fs.writeFileSync(path.join(patchesDir, name), git('diff'));
 		git('checkout', '--', '.');
 	};
-	const state = (): PatchState =>
+	// a child's errors are thrown with its stderr, rather than printed
+	const state = (env: NodeJS.ProcessEnv = process.env): PatchState =>
 		JSON.parse(
 			execFileSync(
 				process.execPath,
@@ -37,7 +38,7 @@ describe('patches.mjs', () => {
 					repo,
 					patchesDir,
 				],
-				{ encoding: 'utf8' }
+				{ encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] }
 			)
 		);
 
@@ -163,6 +164,39 @@ describe('patches.mjs', () => {
 		git('update-index', '--assume-unchanged', 'b.txt');
 		write('b.txt', ['changed']);
 		expect(state()).toMatchObject({ applied: 0 });
+	});
+
+	it('sees a same-size change made in the second the index was written', () => {
+		// git rehashes a file whose mtime isn't older than the index's, so the copy of the index must keep its mtime
+		const second = new Date('2026-01-01T00:00:00Z');
+		const file = path.join(repo, 'a.txt');
+		fs.utimesSync(file, second, second);
+		git('update-index', '--refresh');
+		const recorded = git('ls-files', '--debug', 'a.txt');
+		write('a.txt', ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'EIGHT']);
+		fs.utimesSync(file, second, second);
+		fs.utimesSync(path.join(repo, '.git', 'index'), second, second);
+		// the index can't tell the file changed by its stats alone (ctime aside)
+		expect(git('ls-files', '--debug', 'a.txt').split('\n')[1]).toBe(
+			recorded.split('\n')[1]
+		);
+		expect(state()).toMatchObject({ applied: -1 });
+	});
+
+	it('throws when git is killed, rather than reporting a broken patch', () => {
+		const bin = path.join(path.dirname(repo), 'bin');
+		fs.mkdirSync(bin);
+		const real = execFileSync('sh', ['-c', 'command -v git'], {
+			encoding: 'utf8',
+		}).trim();
+		fs.writeFileSync(
+			path.join(bin, 'git'),
+			`#!/bin/sh\ncase " $* " in *" apply "*) kill -9 $$ ;; esac\nexec ${real} "$@"\n`,
+			{ mode: 0o755 }
+		);
+		expect(() =>
+			state({ ...process.env, PATH: `${bin}:${process.env.PATH}` })
+		).toThrow(/SIGKILL|killed/);
 	});
 
 	it("refuses a directory that isn't a checkout", () => {
