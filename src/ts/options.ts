@@ -38,7 +38,8 @@ export interface EngineOptions {
 	// before the end-of-thinking tag when it runs out
 	readonly reasoningBudget?: number;
 	readonly reasoningBudgetMessage?: string;
-	// --chat-template-kwargs: default extra variables for the chat template
+	// --chat-template-kwargs: default extra variables for the chat template (turn thinking on/off with --reasoning in
+	// `args`, or per request)
 	readonly chatTemplateKwargs?: { readonly [key: string]: unknown };
 }
 

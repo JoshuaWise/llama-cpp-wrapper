@@ -14,7 +14,7 @@ export type RouteName =
 // A JSON schema, passed through to llama.cpp unchanged.
 export type JsonSchema = { readonly [key: string]: unknown };
 
-// One part of a message's content. Media parts are base64 data URLs (or raw base64 for audio), as llama-server takes.
+// One part of a message's content. Media parts are base64 (data URLs or raw), as llama-server takes.
 export type ContentPart =
 	| { readonly type: 'text'; readonly text: string }
 	| { readonly type: 'image_url'; readonly image_url: { readonly url: string } }
@@ -172,6 +172,7 @@ export interface CompletionResult {
 	readonly content: string;
 	readonly stop_type?: string;
 	readonly tokens_evaluated?: number;
+	readonly tokens_predicted?: number;
 	readonly timings?: Timings;
 	readonly [key: string]: unknown;
 }

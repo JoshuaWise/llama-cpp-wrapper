@@ -287,6 +287,12 @@ describe('engine load', () => {
 		expect(error.message).toContain('no-such-model.gguf');
 	});
 
+	it('rejects context shift', async () => {
+		expect(await loadError([...storiesArgs, '--context-shift'])).toMatchObject({
+			type: 'invalid_request_error',
+		});
+	});
+
 	it('rejects idle sleep, which an engine can hang closing from', async () => {
 		expect(
 			await loadError([...storiesArgs, '--sleep-idle-seconds', '1'])

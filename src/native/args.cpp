@@ -47,6 +47,10 @@ std::optional<args_error> parse_engine_args(const std::vector<std::string> & arg
         // the process if reloading the model fails
         return args_error{"--sleep-idle-seconds isn't supported; close the engine to free its memory", false};
     }
+    if (params.ctx_shift) {
+        // a full context stops generation instead (finish reason "length"), so output never silently loses its start
+        return args_error{"--context-shift isn't supported; generation stops when the context is full", false};
+    }
     if (auto reason = enforce_gpu_placement(params)) {
         return args_error{*reason, true};
     }

@@ -34,8 +34,8 @@ jobs:
         run: |
           sudo apt-get update
           # Vulkan headers and loader for the build (ggml builds its own shader compiler); Mesa's software Vulkan device
-          # (lavapipe) for the tests
-          sudo apt-get install -y cmake ninja-build libvulkan-dev mesa-vulkan-drivers clang-format
+          # (lavapipe) for the tests; ffmpeg for the video test
+          sudo apt-get install -y cmake ninja-build libvulkan-dev mesa-vulkan-drivers clang-format ffmpeg
 
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'

@@ -1,16 +1,37 @@
 import { spawnSync } from 'node:child_process';
-import {
-	ChatMessage,
-	ChatRequest,
-	Engine,
-	LlamaCppError,
-	loadEngine,
-	Tool,
-} from '../../dist/index';
+import fs from 'node:fs';
+import path from 'node:path';
+import { ChatMessage, ChatRequest, Engine, loadEngine, Tool } from '../../dist/index';
 import { models, quiet } from './native';
 import { solidPng } from './png';
 
 jest.setTimeout(600_000);
+
+// A chat request about a one-second, solid red video.
+function videoRequest(): ChatRequest {
+	const video = fs
+		.readFileSync(path.resolve('test/fixtures/red.mp4'))
+		.toString('base64');
+	return {
+		messages: [
+			{
+				role: 'user',
+				content: [
+					{
+						type: 'input_video',
+						input_video: { url: `data:video/mp4;base64,${video}` },
+					},
+					{
+						type: 'text',
+						text: 'What color is this video? Answer with one word.',
+					},
+				],
+			},
+		],
+		max_tokens: 8,
+		temperature: 0,
+	};
+}
 
 const noThinking = { chat_template_kwargs: { enable_thinking: false } };
 const text = (parts: ReadonlyArray<{ type: string; text: string }>, type: string) =>
@@ -55,7 +76,7 @@ describe('chat with Qwen3', () => {
 		const first = await engine.chat({
 			messages,
 			tools: [weatherTool],
-			max_tokens: 400,
+			max_tokens: 1000,
 			temperature: 0,
 		});
 		expect(first.finishReason).toBe('tool_calls');
@@ -116,6 +137,7 @@ describe('chat with Qwen3', () => {
 
 	it('ends reasoning on request', async () => {
 		let ended = false;
+		let endResult: Promise<unknown> = Promise.resolve();
 		const result = await engine.chat(
 			{
 				messages: [
@@ -132,14 +154,25 @@ describe('chat with Qwen3', () => {
 				onChunk: (chunk) => {
 					if (!ended && chunk.choices[0]?.delta.reasoning_content) {
 						ended = true;
-						void engine.endReasoning(chunk.id);
+						endResult = engine.endReasoning(chunk.id);
 					}
 				},
 			}
 		);
 		expect(ended).toBe(true);
+		await expect(endResult).resolves.toBeUndefined();
 		expect(result.parts.some((p) => p.type === 'content')).toBe(true);
 		expect(result.usage?.completion_tokens).toBeLessThan(200);
+	});
+
+	it('turns reasoning off per request with reasoning_effort "none"', async () => {
+		const result = await engine.chat({
+			messages: [{ role: 'user', content: 'What is 2+3? Answer briefly.' }],
+			max_tokens: 100,
+			temperature: 0,
+			reasoning_effort: 'none',
+		});
+		expect(result.parts.map((p) => p.type)).toEqual(['content']);
 	});
 
 	it('counts the exact prompt tokens, tools included', async () => {
@@ -341,30 +374,50 @@ describe('multimodal (SmolVLM)', () => {
 			expect(await ask([255, 0, 0])).toMatch(/red/i);
 			expect(await ask([0, 0, 255])).toMatch(/blue/i);
 
-			// video decoding needs a runtime ffmpeg (the acceptance suite covers video itself); without one, a video
-			// input fails that request only
-			if (spawnSync('ffmpeg', ['-version']).error) {
-				const video = engine.chat({
-					messages: [
-						{
-							role: 'user',
-							content: [
-								{
-									type: 'input_video',
-									input_video: { url: 'data:video/mp4;base64,AAAA' },
-								},
-								{ type: 'text', text: 'What color is this video?' },
-							],
-						},
-					],
-					max_tokens: 4,
-				});
-				await expect(video).rejects.toBeInstanceOf(LlamaCppError);
-				expect(await ask([255, 0, 0])).toMatch(/red/i);
+			// video is decoded by a runtime ffmpeg
+			if (!spawnSync('ffmpeg', ['-version']).error) {
+				const result = await engine.chat(videoRequest());
+				expect(text(result.parts, 'content')).toMatch(/red/i);
 			}
 		} finally {
 			await engine.close();
 		}
+	});
+});
+
+describe('video without ffmpeg (SmolVLM)', () => {
+	it('fails only the video request', () => {
+		// a child process whose PATH has no ffmpeg
+		const script = `
+			const { loadEngine } = require(${JSON.stringify(path.resolve('dist/index'))});
+			(async () => {
+				const engine = await loadEngine(${JSON.stringify({
+					model: models.smolvlm,
+					mmproj: models.smolvlmMmproj,
+					contextSize: 4096,
+					parallel: 1,
+					args: quiet,
+				})});
+				const outcome = await engine.chat(${JSON.stringify(videoRequest())}).then(
+					() => ({ ok: true }),
+					(err) => ({ ok: false, name: err.name, status: err.status })
+				);
+				const after = await engine.chat({ messages: [{ role: 'user', content: 'Say hi.' }], max_tokens: 2 });
+				await engine.close();
+				console.log(JSON.stringify({ ...outcome, after: after.usage.completion_tokens }));
+			})();
+		`;
+		const child = spawnSync(process.execPath, ['-e', script], {
+			env: { ...process.env, PATH: path.dirname(process.execPath) },
+			encoding: 'utf8',
+		});
+		const lines = child.stdout.trim().split('\n');
+		expect(JSON.parse(lines[lines.length - 1])).toEqual({
+			ok: false,
+			name: 'LlamaCppError',
+			status: 400,
+			after: 2,
+		});
 	});
 });
 
@@ -391,6 +444,26 @@ describe('slots', () => {
 			);
 			for (const result of results)
 				expect(result.usage?.completion_tokens).toBe(10);
+
+			// each slot's budget is its own share of the context
+			await expect(
+				engine.chat({
+					messages: [{ role: 'user', content: 'word '.repeat(200) }],
+					max_tokens: 1,
+				})
+			).rejects.toMatchObject({
+				name: 'ContextSizeExceededError',
+				contextSize: 128,
+			});
+
+			// generation stops when the slot's context is full; it never shifts
+			const full = await engine.complete({
+				prompt: 'Once upon a time',
+				n_predict: 1000,
+				ignore_eos: true,
+			});
+			expect(full.stop_type).toBe('limit');
+			expect((full.tokens_evaluated ?? 0) + (full.tokens_predicted ?? 0)).toBe(128);
 		} finally {
 			await engine.close();
 		}
