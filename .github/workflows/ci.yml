@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # the upstream workflow starts it on its bump branch
+  workflow_dispatch:
 
 permissions:
   contents: read

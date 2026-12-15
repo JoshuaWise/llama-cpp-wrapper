@@ -41,30 +41,17 @@ function inspect(tool: string, args: string[]): string {
 
 describe('native addon', () => {
 	it('exports the llama.cpp build it was compiled from', () => {
-		const { llamaCppTag } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-		// the commit a ref names in the submodule, or '' if it has none (a shallow checkout may lack the tag)
-		const revParse = (ref: string) =>
-			spawnSync(
-				'git',
-				[
-					'-C',
-					'deps/llama.cpp',
-					'rev-parse',
-					'--verify',
-					'-q',
-					`${ref}^{commit}`,
-				],
-				{
-					encoding: 'utf8',
-				}
-			).stdout.trim();
-		const head = revParse('HEAD');
-		// an --unpinned build (any other commit, e.g. upstream master) has no release number
-		const pinned = revParse(llamaCppTag) === head;
+		const git = (...args: string[]) =>
+			spawnSync('git', ['-C', 'deps/llama.cpp', ...args], {
+				encoding: 'utf8',
+			}).stdout.trim();
+		const head = git('rev-parse', 'HEAD');
+		// the release tag naming the commit (a pinned build fetches it), or b0 for any other commit
+		const tag =
+			git('describe', '--tags', '--exact-match', '--match', 'b[0-9]*', 'HEAD')
+			|| 'b0';
 		expect(head).not.toBe('');
-		expect(llamaCppBuild).toBe(
-			`${pinned ? llamaCppTag : 'b0'} (${head.slice(0, 7)})`
-		);
+		expect(llamaCppBuild).toBe(`${tag} (${head.slice(0, 7)})`);
 	});
 
 	it('loads the CPU and GPU backends from its own directory', () => {

@@ -28,7 +28,7 @@ try {
 
 `loadEngine(options, signal?)` takes llama-server's command-line arguments (`args`) plus optional typed shorthands for common ones (`model`, `contextSize`, `cacheTypeK`/`cacheTypeV`, `loadMode`, `mmproj`, `parallel`, `kvUnified`, `embedding`, `pooling`, `speculative`, `ropeScaling`, `overrideKv`, `contextCheckpoints`, `checkpointMinStep`, `reasoningBudget`, `reasoningBudgetMessage`, `chatTemplateKwargs`). Any llama-server flag works in `args`; they come last, so they win. A few are rejected: anything that would place model work on the CPU (`-ngl` counts, `--cpu-moe`, `-ot …=CPU`, `--no-kv-offload`, …, rejected with `NoGpuError`), model downloads (`-hf`, `-mu`, …), `--context-shift` (a full context stops generation instead), and `--sleep-idle-seconds` (close the engine to free its memory).
 
-MTP speculative decoding is `speculative: { type: 'draft-mtp' }` for a model whose file carries its MTP head (e.g. Qwen3.5 converted with the head), plus `draftModel` when the head is a separate file (e.g. Gemma 4's `mtp-*.gguf`). Only `-hf` downloads find a separate head automatically.
+MTP speculative decoding is `speculative: { type: 'draft-mtp' }` for a model whose file carries its MTP head (e.g. Qwen3.5 converted with the head), plus `speculative.draftModel` when the head is a separate file (e.g. Gemma 4's `mtp-*.gguf`); llama-server finds a separate head by itself only for `-hf` downloads, which this package rejects.
 
 An `Engine` has:
 
@@ -41,7 +41,7 @@ An `Engine` has:
 | `tokenize(text, opts)`, `detokenize(tokens)` | `/tokenize`, `/detokenize` | |
 | `embed(inputs)` | `/v1/embeddings` | Normalized vectors (load with `embedding: true`). |
 | `endReasoning(id)` | `/control` | Ends an in-flight completion's reasoning (the request needs `reasoning_control: true`). |
-| `request(route, body, opts)` | any of the above | The escape hatch: raw bodies in, parsed JSON out. |
+| `request(route, body, opts)` | any of the above, plus `/props` and `/slots` | The escape hatch, by route name (`'chat_completions'`, `'props'`, …): raw bodies in, parsed JSON out. |
 | `close()` | | Stops in-flight work and frees the model; resolves once memory is returned and every in-flight request has settled. Requests it stops reject with a `LlamaCppError` of type `unavailable_error`. |
 
 Errors are `LlamaCppError { status, type, message }` (llama-server's error types), with `ContextSizeExceededError { promptTokens, contextSize }` for prompts that don't fit and `NoGpuError` when an engine can't run entirely on a GPU.
@@ -60,11 +60,11 @@ The Vulkan backend needs the system's Vulkan loader (`libvulkan.so.1`) and a GPU
 git clone --recurse-submodules https://github.com/JoshuaWise/llama-cpp-wrapper
 cd llama-cpp-wrapper
 npm ci
-npm run build:native            # builds for the host and stages prebuilds/<platform>/
-npm run build:native -- --cuda  # also builds the CUDA backend (needs the CUDA toolkit)
+npm run build:native -- --server  # builds for the host, stages prebuilds/<platform>/, and builds llama-server
+npm run build:native -- --cuda    # also builds the CUDA backend (needs the CUDA toolkit)
 ```
 
-Other options: `--debug`, `--sanitize=address|thread|undefined`, `--server` (also builds `llama-server`, for the parity tests), and `-- -DOPTION=value` to pass CMake options through. Other Unix-like systems can build this way too; use the `llama-cpp-wrapper` entry point there.
+Other options: `--debug`, `--sanitize=address|thread|undefined`, `--server` (also builds `llama-server`, which `npm test`'s parity tests need), `--unpinned` (builds whatever commit `deps/llama.cpp` is at, e.g. master or a new release while updating patches), `--dry-run` (prints the CMake configuration), and `-- -DOPTION=value` to pass CMake options through. Other Unix-like systems can build this way too; use the `llama-cpp-wrapper` entry point there.
 
 ## Testing
 
@@ -86,7 +86,7 @@ Cheapest first:
 
 1. **It's a llama.cpp CLI/server flag:** pass it in `args`. Optionally add a typed shorthand to `src/ts/options.ts`.
 2. **It's a request field** (a sampler, a template kwarg, a reasoning option): put it in the request body. Optionally add it to `src/ts/types.ts`.
-3. **It's a server route:** one line in `src/native/routes.cpp`, one method in `src/ts/engine.ts`.
+3. **It's a server route:** one line in `src/native/routes.cpp`, its name in `RouteName` (`src/ts/types.ts`), one method in `src/ts/engine.ts`.
 4. **It's in llama.cpp but not behind the server** (e.g. reading GGUF metadata without loading a model): a small native function that calls the upstream function and returns JSON, plus a TypeScript wrapper. It calls upstream logic; it never re-implements it.
 5. **llama.cpp can't do it:** contribute it upstream.
 
@@ -94,14 +94,14 @@ Cheapest first:
 
 The addon links llama.cpp's `server-context` library, parses an engine's arguments with llama.cpp's own argument parser, and calls `server_routes` handlers directly with request bodies, streaming their output back through thread-safe functions. Each engine has a loop thread, and each request its own thread.
 
-The bridge depends on these llama.cpp internals (not the stable C API), confined to `src/native/engine.cpp`, `args.cpp`, `request.cpp`, and `routes.cpp`:
+The bridge depends on these llama.cpp internals (not the stable C API), confined to `src/native/engine.cpp`, `args.cpp`, `request.cpp`, `routes.cpp`, `gpu.cpp`, and `backend.cpp`:
 
-- `server_context::{load_model, start_loop, terminate, get_meta}` and `server_prepare_params()`
+- `server_context::{load_model, start_loop, terminate, get_meta}`, `server_context_meta`, and `server_prepare_params()`
 - `server_routes`: its constructor, `update_meta()`, and the handler members
-- `server_http_req` / `server_http_res` (`next()`, `on_complete()`)
-- `common_params` and `common_params_parse_no_exit()`
+- `server_http_req` / `server_http_res` (`next()`, `on_complete()`), `server_error`, and `format_error_response()`
+- `common_params` (including the GPU placement fields `gpu.cpp` checks), `common_params_parse_no_exit()`, and `common_init()`
 
-A nightly CI job builds against llama.cpp `master` and opens an issue when these change.
+A nightly CI job builds against llama.cpp `master` (skipping patches master already has) and opens an issue when these change.
 
 ### Upstream patches
 
@@ -113,7 +113,7 @@ A nightly CI job builds against llama.cpp `master` and opens an issue when these
 node scripts/bump-llama-cpp.mjs b13400   # a llama.cpp release tag
 ```
 
-It moves the submodule, stops if a patch no longer applies or is upstream now (update or delete it, then re-run), regenerates `THIRD_PARTY_LICENSES`, rebuilds, and runs the tests. CI opens a pull request like this for each new llama.cpp release.
+It moves the submodule, stops if a patch no longer applies or is upstream now (update or delete it, building with `--unpinned` meanwhile, then re-run), regenerates `THIRD_PARTY_LICENSES`, rebuilds, and runs the tests. It refuses to start if `deps/llama.cpp` has changes other than the patches. CI keeps a pull request like this open for the latest llama.cpp release (enable "Allow GitHub Actions to create and approve pull requests" in the repository settings), and opens an issue when a bump fails.
 
 ## License
 

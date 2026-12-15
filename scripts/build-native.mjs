@@ -4,6 +4,7 @@ import cmakeJs from 'cmake-js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { listPatches, patchState } from './patches.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const llamaDir = path.join(root, 'deps', 'llama.cpp');
@@ -138,65 +139,27 @@ function run(cmd, args, env = process.env) {
 	if (result.status !== 0) fail(`${cmd} failed with exit code ${result.status}`);
 }
 
-// Applies the patches in patches/ to the submodule (in filename order) that aren't applied yet. What's applied is found
-// by comparing whole trees with the tree after each prefix of the series, because a later patch may change the context
-// an earlier one would need to reverse cleanly.
-function applyPatches() {
-	const patches = fs.existsSync(patchesDir)
-		? fs
-				.readdirSync(patchesDir)
-				.filter((f) => f.endsWith('.patch'))
-				.sort()
-				.map((name) => ({ name, file: path.join(patchesDir, name) }))
-		: [];
-	// trees are built in a scratch index, leaving the submodule's own index alone
-	const indexDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llama-cpp-wrapper-index-'));
-	const env = { ...process.env, GIT_INDEX_FILE: path.join(indexDir, 'index') };
-	const scratch = (...args) =>
-		execFileSync('git', ['-C', llamaDir, ...args], {
-			encoding: 'utf8',
-			env,
-			stdio: ['ignore', 'pipe', 'pipe'],
-		}).trim();
-	// prefixes[k] is the tree with the first k patches applied
-	const prefixes = [];
-	let current;
-	let broken = null;
-	try {
-		scratch('read-tree', 'HEAD');
-		prefixes.push(scratch('write-tree'));
-		for (const { name, file } of patches) {
-			try {
-				scratch('apply', '--cached', file);
-			} catch (err) {
-				if (err?.status === undefined) throw err;
-				broken = name;
-				break;
-			}
-			prefixes.push(scratch('write-tree'));
-		}
-		if (!broken) {
-			// starting from the submodule's own index reuses its file stats, so only changed files are hashed
-			fs.copyFileSync(
-				git('rev-parse', '--path-format=absolute', '--git-path', 'index'),
-				env.GIT_INDEX_FILE
-			);
-			scratch('add', '-A');
-			current = scratch('write-tree');
-		}
-	} finally {
-		fs.rmSync(indexDir, { recursive: true, force: true });
-	}
-	if (broken)
-		fail(`patch ${broken} doesn't apply to deps/llama.cpp's commit; update it`);
-	const applied = prefixes.lastIndexOf(current);
+// Applies the patches deps/llama.cpp doesn't have yet. An --unpinned build skips the ones its commit already has
+// (merged upstream), so tracking master keeps working until a bump deletes them.
+function applyPatches(unpinned) {
+	const { upstream, broken, applied, pending } = patchState(
+		llamaDir,
+		listPatches(patchesDir)
+	);
+	if (upstream.length && !unpinned)
+		fail(`these patches are upstream now; delete them: ${upstream.join(', ')}`);
+	if (broken.length)
+		fail(
+			`these patches don't apply to deps/llama.cpp's commit; update them: ${broken.join(', ')}`
+		);
 	if (applied < 0) {
 		fail(
 			'deps/llama.cpp has changes other than the patches (e.g. from an older version of them); reset it with: '
 				+ 'git -C deps/llama.cpp checkout -- . && git -C deps/llama.cpp clean -fd'
 		);
 	}
-	for (const { name, file } of patches.slice(applied)) {
+	for (const name of upstream) console.log(`skipped ${name}: upstream already has it`);
+	for (const { name, file } of pending) {
 		git('apply', file);
 		console.log(`applied ${name}`);
 	}
@@ -207,8 +170,25 @@ function applyPatches() {
 // A shallow checkout has no history, so llama.cpp's own git-based build number would be wrong; it's passed explicitly.
 function llamaBuild(unpinned) {
 	if (unpinned) {
-		// any commit (e.g. upstream master): there's no release number to report
-		return { number: '0', commit: git('rev-parse', '--short=7', 'HEAD') };
+		// any commit (e.g. upstream master): reports a release number only if a release tag names the commit
+		const tag = spawnSync(
+			'git',
+			[
+				'-C',
+				llamaDir,
+				'describe',
+				'--tags',
+				'--exact-match',
+				'--match',
+				'b[0-9]*',
+				'HEAD',
+			],
+			{ encoding: 'utf8' }
+		).stdout.trim();
+		return {
+			number: tag ? tag.slice(1) : '0',
+			commit: git('rev-parse', '--short=7', 'HEAD'),
+		};
 	}
 	const tag = JSON.parse(
 		fs.readFileSync(path.join(root, 'package.json'), 'utf8')
@@ -465,7 +445,7 @@ if (options.dryRun) {
 }
 // a failed build must not leave an older prebuild in place for the tests to pick up
 fs.rmSync(stageDir, { recursive: true, force: true });
-applyPatches();
+applyPatches(options.unpinned);
 configureAndBuild(buildDir, options, defines);
 stage(buildDir);
 if (options.server) buildServer(buildDir, options);

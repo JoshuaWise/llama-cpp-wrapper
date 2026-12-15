@@ -9,6 +9,7 @@ jobs:
   # Builds and tests against llama.cpp master, so a change to the internals the bridge uses shows up before a bump.
   master:
     runs-on: ubuntu-24.04
+    concurrency: upstream-master
     permissions:
       contents: read
       issues: write
@@ -25,29 +26,51 @@ jobs:
           git -C deps/llama.cpp fetch --depth=1 origin master
           git -C deps/llama.cpp checkout FETCH_HEAD
       - run: npm ci
-      - run: npm run build:native -- --unpinned --server
       - run: node scripts/fetch-test-models.mjs
-      - run: npm test -- --runInBand
+      # patches already merged into master are skipped
+      - id: build
+        run: npm run build:native -- --unpinned --server
+      - id: test
+        run: npm test -- --runInBand
         env:
           GGML_VK_VISIBLE_DEVICES: '0'
       - name: Report the breakage
-        if: failure()
+        if: failure() && (steps.build.outcome == 'failure' || steps.test.outcome == 'failure')
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           gh label create upstream-break --color B60205 --force
-          if [ -z "$(gh issue list --label upstream-break --state open --json number --jq '.[].number')" ]; then
+          issue=$(gh issue list --label upstream-break --state open --json number --jq '.[0].number')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "Still failing: $RUN_URL"
+          else
             gh issue create --label upstream-break --title "llama.cpp master breaks the build or tests" \
               --body "The nightly build against llama.cpp master failed: $RUN_URL"
           fi
+      - name: Close the breakage report
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          for issue in $(gh issue list --label upstream-break --state open --json number --jq '.[].number'); do
+            gh issue close "$issue" --comment "Passing again: $RUN_URL"
+          done
 
-  # Opens a pull request moving the submodule to each new llama.cpp release tag.
+  # Keeps one pull request moving the submodule to the latest llama.cpp release tag. Creating pull requests needs the
+  # repository setting "Allow GitHub Actions to create and approve pull requests". Pushes made with the workflow token
+  # don't trigger other workflows, so CI is started on the branch explicitly.
   release:
     runs-on: ubuntu-24.04
+    concurrency: upstream-release
     permissions:
+      actions: write
       contents: write
+      issues: write
       pull-requests: write
+    env:
+      BRANCH: bump/llama-cpp
     steps:
       - uses: actions/checkout@v4
         with:
@@ -57,31 +80,58 @@ jobs:
           node-version: 24
       - name: Find the latest llama.cpp release
         id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           latest=$(git ls-remote --tags --refs https://github.com/ggml-org/llama.cpp 'b*' | sed 's|.*refs/tags/||' | sort -V | tail -1)
           current=$(node -p 'require("./package.json").llamaCppTag')
+          proposed=$(gh pr list --head "$BRANCH" --state open --json title --jq '.[0].title')
           echo "tag=$latest" >> "$GITHUB_OUTPUT"
-          [ "$latest" != "$current" ] && echo "newer=true" >> "$GITHUB_OUTPUT" || true
+          # nothing to do when it's pinned already, or the open pull request proposes it
+          if [ "$latest" != "$current" ] && [ "$proposed" != "Bump llama.cpp to $latest" ]; then
+            echo "newer=true" >> "$GITHUB_OUTPUT"
+          fi
       - if: steps.latest.outputs.newer == 'true'
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libvulkan-dev mesa-vulkan-drivers
       - if: steps.latest.outputs.newer == 'true'
         run: npm ci
       - if: steps.latest.outputs.newer == 'true'
+        id: bump
         run: node scripts/bump-llama-cpp.mjs ${{ steps.latest.outputs.tag }}
         env:
           GGML_VK_VISIBLE_DEVICES: '0'
       - if: steps.latest.outputs.newer == 'true'
-        name: Open the pull request
+        name: Open or update the pull request
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.latest.outputs.tag }}
         run: |
-          branch="bump/llama-cpp-$TAG"
-          git ls-remote --exit-code origin "refs/heads/$branch" && exit 0
           git config user.name github-actions
           git config user.email github-actions@users.noreply.github.com
-          git checkout -b "$branch"
+          git checkout -B "$BRANCH"
           git add deps/llama.cpp package.json THIRD_PARTY_LICENSES
           git commit -m "Bump llama.cpp to $TAG"
-          git push origin "$branch"
-          gh pr create --title "Bump llama.cpp to $TAG" --body "Moves deps/llama.cpp to $TAG; the build and tests passed."
+          git push --force origin "$BRANCH"
+          title="Bump llama.cpp to $TAG"
+          body="Moves deps/llama.cpp to $TAG; the Linux build and tests passed."
+          if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            gh pr edit "$BRANCH" --title "$title" --body "$body"
+          else
+            gh pr create --head "$BRANCH" --title "$title" --body "$body"
+          fi
+          gh workflow run ci.yml --ref "$BRANCH"
+      - name: Report the failed bump
+        if: failure() && steps.bump.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.latest.outputs.tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create bump-failed --color B60205 --force
+          issue=$(gh issue list --label bump-failed --state open --json number --jq '.[0].number')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "Bumping to $TAG failed: $RUN_URL"
+          else
+            gh issue create --label bump-failed --title "Bumping llama.cpp failed" \
+              --body "Bumping to $TAG failed (a patch needs updating or deleting, or the build or tests broke): $RUN_URL"
+          fi
