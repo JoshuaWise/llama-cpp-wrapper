@@ -124,7 +124,9 @@ for (const [name, model] of Object.entries(config.chat ?? {})) {
 			});
 			expect(text(result.parts, 'reasoning').length).toBeGreaterThan(0);
 			// 391 = 17 × 23
-			expect(text(result.parts, 'content')).toMatch(/\b(no|not)\b/i);
+			const answer = text(result.parts, 'content');
+			expect(answer).toMatch(/\b(no|not)\b/i);
+			expect(answer).not.toMatch(/\byes\b/i);
 		});
 
 		it('injects the budget message when the reasoning budget runs out', async () => {
@@ -150,7 +152,8 @@ for (const [name, model] of Object.entries(config.chat ?? {})) {
 }
 
 // Follow-up turns restore a context checkpoint instead of re-evaluating the history, which hybrid and sliding-window
-// models can't otherwise reuse.
+// models can't otherwise reuse. The history (about 2,300 tokens) is longer than the sliding windows of current models (e.g. 512 or 1024), which a cache can reuse directly while
+// it still holds every position.
 const prefixReuseModels: ReadonlyArray<readonly [string, string | undefined]> = [
 	['hybrid', config.hybrid],
 	['swa', config.swa],
@@ -160,13 +163,17 @@ for (const [kind, model] of prefixReuseModels) {
 		it("doesn't re-evaluate the history on follow-up turns", async () => {
 			const engine = await loadEngine({
 				model,
-				contextSize: 8192,
+				contextSize: 4096,
 				parallel: 1,
 				args: extraArgs,
 			});
 			try {
+				const facts = Array.from(
+					{ length: 150 },
+					(_, i) => `Fact ${i + 1}: ${i + 1} squared is ${(i + 1) ** 2}.`
+				);
 				const messages: ChatMessage[] = [
-					{ role: 'system', content: 'You are concise.' },
+					{ role: 'system', content: `You are concise. ${facts.join(' ')}` },
 				];
 				const turn = async (content: string) => {
 					messages.push({ role: 'user', content });
@@ -187,6 +194,7 @@ for (const [kind, model] of prefixReuseModels) {
 				await turn('Name a planet.');
 				await turn('Name another one.');
 				const third = await turn('And one more.');
+				expect(third.timings?.cache_n).toBeGreaterThan(1500);
 				expect(third.timings?.prompt_n).toBeLessThan(
 					(third.usage?.prompt_tokens ?? 0) / 2
 				);
@@ -335,6 +343,7 @@ describeIf(config.multimodal, 'multimodal')('multimodal model', () => {
 		const video = hasFfmpeg
 			? fs.readFileSync(path.resolve('test/fixtures/red.mp4'))
 			: Buffer.from('not a video');
+		if (hasFfmpeg) expect(engine.meta.modalities.video).toBe(true);
 		const request = ask([
 			{
 				type: 'input_video',
@@ -343,10 +352,13 @@ describeIf(config.multimodal, 'multimodal')('multimodal model', () => {
 			{ type: 'text', text: 'What color is this video? Answer with one word.' },
 		]);
 		if (hasFfmpeg) {
-			expect(engine.meta.modalities.video).toBe(true);
 			expect(text((await request).parts, 'content')).toMatch(/red/i);
 		} else {
-			await expect(request).rejects.toThrow();
+			// a failed decode, not e.g. a model without video input
+			await expect(request).rejects.toMatchObject({
+				name: 'LlamaCppError',
+				status: 400,
+			});
 			// and the engine keeps working
 			expect(
 				(await ask([{ type: 'text', text: 'Say hi.' }])).parts.length

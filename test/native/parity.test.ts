@@ -196,6 +196,8 @@ describe('parity with llama-server', () => {
 			},
 		};
 		const expected = await post<{ content: string }>(server.url, '/completion', body);
+		// the schema was applied
+		expect(expected.content).toMatch(/^\s*\{/);
 		expect((await engine.complete(body)).content).toBe(expected.content);
 		expect(await engine.countChatTokens(chat)).toBe(
 			(

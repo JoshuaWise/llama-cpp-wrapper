@@ -54,25 +54,51 @@ describe('engine lifecycle stress', () => {
 				args: [...quiet, '-b', '8', '-ub', '8'],
 			});
 			let closing: Promise<void> | undefined;
-			// alternate between closing right away (prompt) and at the first token (generation)
-			const generating = engine.chat(longPrompt, {
-				onChunk: () => {
-					closing ??= engine.close();
-				},
-			});
-			if (i % 2 === 0) closing = engine.close();
+			let progress = 0;
+			// alternate between closing after the first prompt batch (the server reports progress after each, starting
+			// at 0%) and at the first generated token
+			const generating = engine.request(
+				'chat_completions',
+				{ ...longPrompt, stream: true, return_progress: true },
+				{
+					onChunk: (chunk) => {
+						const prompt =
+							typeof chunk === 'object'
+							&& chunk !== null
+							&& 'prompt_progress' in chunk;
+						if (i % 2 === 0 ? prompt && ++progress === 2 : !prompt)
+							closing ??= engine.close();
+					},
+				}
+			);
 			await expect(generating).rejects.toMatchObject({ type: 'unavailable_error' });
+			expect(closing).toBeDefined();
 			await closing;
 		}
 	});
 
 	it('cancels loads at random points', async () => {
+		const start = performance.now();
+		await (await loadEngine(options)).close();
+		const loadTime = performance.now() - start;
+		let loaded = 0;
 		for (let i = 0; i < cycles; i++) {
 			const controller = new AbortController();
 			const loading = loadEngine(options, controller.signal);
-			setTimeout(() => controller.abort(), i % 10);
-			const engine = await loading.catch(() => null);
+			// from at once to past a load's end
+			setTimeout(() => controller.abort(), ((i % 10) / 6) * loadTime);
+			const engine = await loading.catch((err: unknown) => {
+				// only the abort may fail a load
+				expect(err).toMatchObject({ name: 'AbortError' });
+				return null;
+			});
+			if (engine) loaded++;
 			await engine?.close();
+		}
+		console.log(`${loaded} of ${cycles} loads finished before their abort`);
+		if (cycles >= 10) {
+			expect(loaded).toBeGreaterThan(0);
+			expect(loaded).toBeLessThan(cycles);
 		}
 	});
 
@@ -92,9 +118,16 @@ describe('engine lifecycle stress', () => {
 			fs.existsSync('/proc/self/task')
 				? fs.readdirSync('/proc/self/task').length
 				: 0;
-		await drop(); // warm-up: the GPU driver's own threads
-		await settledRss();
-		const baseline = threads();
+		// warm-up: the GPU driver's own threads. The baseline is taken once this engine is gone too.
+		await drop();
+		for (let i = 0; i < 100 && finalized < 1; i++) await settledRss();
+		let baseline = threads();
+		for (let i = 0; i < 100; i++) {
+			await settledRss();
+			if (threads() === baseline) break;
+			baseline = threads();
+		}
+		expect(finalized).toBe(1);
 		for (let i = 0; i < count; i++) await drop();
 		for (let i = 0; i < 100 && (finalized < count + 1 || threads() > baseline); i++)
 			await settledRss();
