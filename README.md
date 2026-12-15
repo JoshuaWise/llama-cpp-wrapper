@@ -105,7 +105,7 @@ A nightly CI job builds against llama.cpp `master` and opens an issue when these
 
 ### Upstream patches
 
-`patches/` holds small patches applied to the submodule at build time, each meant to be upstreamed (the goal is an empty directory): a non-exiting argument parser, `server_prepare_params()` exposed from `server-context`, sub-second cancellation polling, keeping a host's already-loaded backends, a chainable load-progress callback (so loads can be cancelled), a thread-safe log scope for `--fit`, thread-safe date formatting and log verbosity, and a race-free queue start.
+`patches/` holds small patches applied to the submodule at build time, each meant to be upstreamed (the goal is an empty directory): a non-exiting argument parser, `server_prepare_params()` exposed from `server-context`, sub-second cancellation polling, keeping a host's already-loaded backends, a chainable load-progress callback (so loads can be cancelled), a thread-safe log scope for `--fit`, thread-safe date formatting and log settings, a race-free queue start, and Vulkan diagnostics that don't race between contexts.
 
 ### Updating llama.cpp
 

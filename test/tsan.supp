@@ -21,6 +21,3 @@ race:libswresample.so
 # - every server_context constructor sets mtmd's process-wide logger to the same callback
 race:mtmd_log_set
 race:mtmd_helper_log_set
-# - the Vulkan backend records which graph nodes it submitted last, per device, only for its device-lost message;
-#   two contexts computing on one device overwrite each other's record
-race:ggml_backend_vk_graph_compute

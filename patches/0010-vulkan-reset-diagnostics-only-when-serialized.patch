@@ -1,0 +1,21 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index f425f7b..260a1cc 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -16601,9 +16601,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+ 
+-    ctx->device->diag_cgraph = nullptr;
+-    ctx->device->diag_prev_start = -1;
+-    ctx->device->diag_prev_end = -1;
++    // the device-lost diagnostics are only recorded (and read) with serialized submissions; other contexts on the
++    // same device may be computing concurrently
++    if (ctx->device->serialize_submissions) {
++        ctx->device->diag_cgraph = nullptr;
++        ctx->device->diag_prev_start = -1;
++        ctx->device->diag_prev_end = -1;
++    }
+ 
+     if (vk_instance.debug_utils_support) {
+         ctx->device->debug_cmdbuf_idx = 0;
