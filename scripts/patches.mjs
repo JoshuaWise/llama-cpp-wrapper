@@ -10,7 +10,7 @@ export function listPatches(dir) {
 				.readdirSync(dir)
 				.filter((f) => f.endsWith('.patch'))
 				.sort()
-				.map((name) => ({ name, file: path.join(dir, name) }))
+				.map((name) => ({ name, file: path.resolve(dir, name) }))
 		: [];
 }
 

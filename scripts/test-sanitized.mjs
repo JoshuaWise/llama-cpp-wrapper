@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -7,7 +7,8 @@ const root = path.resolve(import.meta.dirname, '..');
 const usage =
 	'usage: test-sanitized.mjs <address|thread|undefined> [jest arguments]\n'
 	+ 'Builds the addon with the sanitizer (staging it into prebuilds/), runs the native and stress tests (or the given\n'
-	+ 'Jest arguments) with the sanitizer runtime loaded into Node, then restores the release build.';
+	+ 'Jest arguments) with the sanitizer runtime loaded into Node, then restores the default release build (with\n'
+	+ 'llama-server if it was built; other build options are not restored).';
 
 // The runtime library each sanitizer needs loaded before Node starts (Node itself isn't instrumented), and its
 // options. UBSan's runtime is linked into the instrumented libraries themselves.
@@ -42,23 +43,42 @@ const SANITIZERS = {
 };
 
 const [sanitizer, ...jestArgs] = process.argv.slice(2);
-if (!Object.hasOwn(SANITIZERS, sanitizer)) {
+// a missing argument would otherwise name the `undefined` sanitizer
+if (typeof sanitizer !== 'string' || !Object.hasOwn(SANITIZERS, sanitizer)) {
 	console.error(usage);
 	process.exit(2);
 }
 const { library, env } = SANITIZERS[sanitizer];
 
-// Runs a command with inherited output; returns its exit status (1 if it was killed by a signal).
-function run(command, args, extraEnv = {}) {
-	const result = spawnSync(command, args, {
-		cwd: root,
-		stdio: 'inherit',
-		env: { ...process.env, ...extraEnv },
+// The command running now, which a SIGINT or SIGTERM is forwarded to.
+let current = null;
+let interrupted = null;
+for (const signal of ['SIGINT', 'SIGTERM']) {
+	process.on(signal, () => {
+		// a second signal stops waiting for the restore
+		if (interrupted) process.exit(130);
+		interrupted = signal;
+		current?.kill(signal);
 	});
-	if (result.error) throw result.error;
-	if (result.signal)
-		console.error(`test-sanitized: ${command} was killed by ${result.signal}`);
-	return result.status ?? 1;
+}
+
+// Runs a command with inherited output; resolves to its exit status (1 if it was killed by a signal).
+function run(command, args, extraEnv = {}) {
+	return new Promise((resolve, reject) => {
+		const child = spawn(command, args, {
+			cwd: root,
+			stdio: 'inherit',
+			env: { ...process.env, ...extraEnv },
+		});
+		current = child;
+		child.on('error', reject);
+		child.on('exit', (code, signal) => {
+			current = null;
+			if (signal)
+				console.error(`test-sanitized: ${command} was killed by ${signal}`);
+			resolve(code ?? 1);
+		});
+	});
 }
 
 // The path of the sanitizer runtime that the C compiler links against. Apple's clang keeps its runtimes in its
@@ -95,19 +115,11 @@ const hadServer = fs.existsSync(
 );
 const runtime = library ? runtimePath(library) : null;
 
-// Ctrl-C reaches Jest too; the build is restored once it has exited
-let interrupted = null;
-for (const signal of ['SIGINT', 'SIGTERM']) {
-	process.on(signal, () => {
-		interrupted = signal;
-	});
-}
-
 let status;
 try {
 	// One CPU backend instead of every CPU variant: inference runs on the GPU, and GCC crashes compiling some variants
 	// with UBSan
-	status = run(process.execPath, [
+	status = await run(process.execPath, [
 		buildScript,
 		`--sanitize=${sanitizer}`,
 		'-DGGML_CPU_ALL_VARIANTS=OFF',
@@ -141,7 +153,7 @@ try {
 					'test/stress',
 				];
 		// Jest's own entry point, not a shell wrapper, so that only Node runs with the runtime preloaded
-		status = run(
+		status = await run(
 			process.execPath,
 			[
 				'--expose-gc',
@@ -155,7 +167,7 @@ try {
 	}
 } finally {
 	console.log('test-sanitized: restoring the release build');
-	const restored = run(process.execPath, [
+	const restored = await run(process.execPath, [
 		buildScript,
 		...(hadServer ? ['--server'] : []),
 	]);
