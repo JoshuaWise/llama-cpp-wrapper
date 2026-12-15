@@ -4,10 +4,16 @@ import path from 'node:path';
 
 const root = path.resolve(import.meta.dirname, '..');
 
-// What each published platform directory must contain, beyond the addon.
+// The newest symbol versions Linux binaries may require: those of manylinux_2_28 (glibc 2.28, GCC 8's libstdc++).
+const LINUX_MINIMUM = { GLIBC: '2.28', GLIBCXX: '3.4.25', CXXABI: '1.3.11' };
+
+// What each published platform directory must contain, beyond the addon, and what its binaries may require.
 const PLATFORMS = {
 	'darwin-arm64': {
 		format: 'macho',
+		machine: 'ARM64',
+		// the oldest macOS the binaries may require (the build's deployment target)
+		minimum: { macOS: '13.3' },
 		required: [
 			/^libllama\.\d+\.dylib$/,
 			/^libggml\.\d+\.dylib$/,
@@ -22,6 +28,8 @@ const PLATFORMS = {
 	},
 	'linux-x64': {
 		format: 'elf',
+		machine: 'EM_X86_64',
+		minimum: LINUX_MINIMUM,
 		required: [
 			/^libllama\.so\.\d+$/,
 			/^libggml\.so\.\d+$/,
@@ -44,6 +52,8 @@ const PLATFORMS = {
 	},
 	'linux-arm64': {
 		format: 'elf',
+		machine: 'EM_AARCH64',
+		minimum: LINUX_MINIMUM,
 		required: [
 			/^libllama\.so\.\d+$/,
 			/^libggml\.so\.\d+$/,
@@ -68,35 +78,60 @@ const PLATFORMS = {
 
 const problems = [];
 
-// The rpaths and needed libraries of an ELF file (via llvm-readobj, which reads every platform's binaries).
+// Compares dotted version numbers.
+function compareVersions(a, b) {
+	const [x, y] = [a.split('.').map(Number), b.split('.').map(Number)];
+	for (let i = 0; i < Math.max(x.length, y.length); i++) {
+		if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) - (y[i] ?? 0);
+	}
+	return 0;
+}
+
+// The machine, rpaths, needed libraries, and required symbol versions (newest of each library) of an ELF file, via
+// llvm-readobj, which reads every platform's binaries.
 function elfInfo(file) {
-	const out = execFileSync('llvm-readobj', ['--dynamic-table', file], {
-		encoding: 'utf8',
-	});
+	const out = execFileSync(
+		'llvm-readobj',
+		['--file-headers', '--dynamic-table', '--version-info', file],
+		{ encoding: 'utf8' }
+	);
+	const versions = {};
+	for (const [, lib, version] of out.matchAll(
+		/\bName: (GLIBC|GLIBCXX|CXXABI)_([\d.]+)\b/g
+	)) {
+		if (compareVersions(version, versions[lib] ?? '0') > 0) versions[lib] = version;
+	}
 	const values = (tag) =>
 		[...out.matchAll(new RegExp(`\\b${tag}\\s+[^\\[\\n]*\\[([^\\]]*)\\]`, 'g'))].map(
 			(m) => m[1]
 		);
 	return {
+		machine: /\bMachine: (\S+)/.exec(out)?.[1],
 		rpaths: [...values('RPATH'), ...values('RUNPATH')],
 		needed: values('NEEDED'),
+		versions,
 	};
 }
 
-// The rpaths and loaded libraries of a Mach-O file.
+// The CPU type, rpaths, loaded libraries, and minimum macOS version of a Mach-O file.
 function machoInfo(file) {
 	const out = execFileSync('llvm-objdump', ['--macho', '--private-headers', file], {
 		encoding: 'utf8',
 	});
 	const commands = out.split(/\nLoad command \d+\n/);
 	const field = (cmd, key) => new RegExp(`\\n\\s*${key} (\\S+)`).exec(cmd)?.[1];
+	const build = commands.find((c) => /cmd LC_BUILD_VERSION\b/.test(c));
 	return {
+		machine: /\bMH_MAGIC_64\s+(\S+)/.exec(out)?.[1],
 		rpaths: commands
 			.filter((c) => /cmd LC_RPATH\b/.test(c))
 			.map((c) => field(c, 'path')),
 		needed: commands
-			.filter((c) => /cmd LC_LOAD(_WEAK)?_DYLIB\b/.test(c))
+			.filter((c) =>
+				/cmd LC_(LOAD|LOAD_WEAK|REEXPORT|LOAD_UPWARD|LAZY_LOAD)_DYLIB\b/.test(c)
+			)
 			.map((c) => field(c, 'name')),
+		versions: { macOS: build && field(build, 'minos') },
 	};
 }
 
@@ -125,8 +160,21 @@ function checkPlatform(platform, spec) {
 			problems.push(`${platform}: stray file ${name}`);
 			continue;
 		}
-		const { rpaths, needed } =
+		const { machine, rpaths, needed, versions } =
 			spec.format === 'elf' ? elfInfo(file) : machoInfo(file);
+		if (machine !== spec.machine)
+			problems.push(
+				`${platform}: ${name} is for ${machine ?? 'an unknown machine'}`
+			);
+		for (const [what, minimum] of Object.entries(spec.minimum)) {
+			const version = versions[what];
+			if (spec.format === 'macho' && !version)
+				problems.push(`${platform}: ${name} names no minimum macOS version`);
+			else if (version && compareVersions(version, minimum) > 0)
+				problems.push(
+					`${platform}: ${name} requires ${what} ${version} (at most ${minimum})`
+				);
+		}
 		const origin = spec.format === 'elf' ? '$ORIGIN' : '@loader_path';
 		if (rpaths.join(':') !== origin)
 			problems.push(
@@ -143,8 +191,13 @@ function checkPlatform(platform, spec) {
 	}
 }
 
-// Checks that every supported platform's prebuilt directory is present, complete, and self-contained, before publishing.
+// Checks that every supported platform's prebuilt directory is present, complete, self-contained, and runs on the
+// oldest supported systems, and that there's nothing else to publish, before publishing.
 for (const [platform, spec] of Object.entries(PLATFORMS)) checkPlatform(platform, spec);
+for (const entry of fs.readdirSync(path.join(root, 'prebuilds'))) {
+	if (!(entry in PLATFORMS))
+		problems.push(`prebuilds/${entry} isn't a published platform`);
+}
 if (!fs.existsSync(path.join(root, 'THIRD_PARTY_LICENSES')))
 	problems.push('THIRD_PARTY_LICENSES is missing');
 if (problems.length) {

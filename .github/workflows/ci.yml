@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+# the Vulkan headers release builds use (see release.yml)
+env:
+  VULKAN_HEADERS: v1.4.371
+
 jobs:
   build:
     strategy:
@@ -38,6 +42,9 @@ jobs:
           # Vulkan headers and loader for the build (ggml builds its own shader compiler); Mesa's software Vulkan device
           # (lavapipe) for the tests; ffmpeg for the video test
           sudo apt-get install -y cmake ninja-build libvulkan-dev mesa-vulkan-drivers clang-format ffmpeg
+          git clone --depth=1 --branch "$VULKAN_HEADERS" https://github.com/KhronosGroup/Vulkan-Headers /tmp/vulkan-headers
+          cmake -S /tmp/vulkan-headers -B /tmp/vulkan-headers/build -DCMAKE_INSTALL_PREFIX=/usr/local
+          sudo cmake --install /tmp/vulkan-headers/build
 
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'

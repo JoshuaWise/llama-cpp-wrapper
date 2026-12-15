@@ -32,7 +32,8 @@ function run(cmd, args, options = {}) {
 
 // Packs the package, installs the tarball into an empty project as a user would, and checks that it loads and runs.
 // A model to load is required: smoke-test.mjs <model.gguf>.
-const model = process.argv[2];
+// the engine loads it from a temporary directory, so a relative path is resolved here
+const model = process.argv[2] && path.resolve(process.argv[2]);
 if (!model || !fs.existsSync(model)) {
 	console.error('usage: smoke-test.mjs <model.gguf>');
 	process.exit(2);

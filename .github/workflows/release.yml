@@ -10,6 +10,14 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
+# a pinned, recent Vulkan-Headers release: features ggml-vulkan.cpp guards with #if (cooperative matrix 2, bfloat16,
+# 64-bit indexing) are compiled out silently against the distributions' older headers
+env:
+  VULKAN_HEADERS: v1.4.371
+
 jobs:
   build:
     strategy:
@@ -40,9 +48,12 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           # Vulkan headers and loader for the build; Mesa's software Vulkan device (lavapipe) for the tests
-          dnf install -y vulkan-headers vulkan-loader-devel mesa-vulkan-drivers
+          dnf install -y vulkan-loader-devel mesa-vulkan-drivers
           pipx install cmake
           pipx install ninja
+          git clone --depth=1 --branch "$VULKAN_HEADERS" https://github.com/KhronosGroup/Vulkan-Headers /tmp/vulkan-headers
+          cmake -S /tmp/vulkan-headers -B /tmp/vulkan-headers/build -DCMAKE_INSTALL_PREFIX=/usr/local
+          cmake --install /tmp/vulkan-headers/build
 
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
@@ -52,6 +63,10 @@ jobs:
 
       # llama-server too, for the parity test
       - run: npm run build:native -- --server
+
+      - name: Check the build used the pinned Vulkan headers
+        if: runner.os == 'Linux'
+        run: grep -qx 'Vulkan_INCLUDE_DIR:PATH=/usr/local/include' build/${{ matrix.platform }}/CMakeCache.txt
 
       - name: Fetch test models
         run: node scripts/fetch-test-models.mjs
@@ -79,6 +94,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - uses: actions/download-artifact@v4
         with:
           name: prebuilds-linux-x64
@@ -104,14 +122,18 @@ jobs:
   cuda:
     runs-on: ubuntu-24.04
     container: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    timeout-minutes: 240
     steps:
+      # before checkout, which needs git for submodules; the Vulkan backend builds its shader compiler with Python
+      - run: |
+          apt-get update
+          apt-get install -y git ca-certificates curl xz-utils python3 cmake ninja-build libvulkan-dev
       - uses: actions/checkout@v4
         with:
           submodules: true
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: apt-get update && apt-get install -y cmake ninja-build git libvulkan-dev
       - run: npm ci
       - run: npm run build:native -- --cuda
       - run: test -f prebuilds/linux-x64/libggml-cuda.so
@@ -130,7 +152,8 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      - run: sudo apt-get update && sudo apt-get install -y llvm
+      # llvm for check-prebuilds; the software Vulkan device for the smoke test
+      - run: sudo apt-get update && sudo apt-get install -y llvm mesa-vulkan-drivers libvulkan1
       - uses: actions/download-artifact@v4
         with:
           pattern: prebuilds-*
@@ -141,12 +164,19 @@ jobs:
             mkdir -p prebuilds
             cp -r "$dir" "prebuilds/${dir#artifacts/prebuilds-}"
           done
+      # runs from a branch (to try the release) never publish
       - name: Check the tag matches package.json
         if: startsWith(github.ref, 'refs/tags/v')
         run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
       - run: npm ci
       - run: node scripts/third-party-licenses.mjs
       - run: node scripts/check-prebuilds.mjs
+      # the package being published, as a user installs it (on linux-x64)
+      - run: node scripts/fetch-test-models.mjs stories15M-q4_0.gguf
+      - name: Packaging smoke test
+        env:
+          GGML_VK_VISIBLE_DEVICES: '0'
+        run: node scripts/smoke-test.mjs test/models/stories15M-q4_0.gguf
       - name: Report the package size
         run: |
           npm pack --dry-run --json | node -e '
@@ -156,8 +186,14 @@ jobs:
               const size = p.files.filter((f) => f.path.startsWith(`prebuilds/${dir}/`)).reduce((s, f) => s + f.size, 0);
               console.log(`  ${dir}: ${(size / 2 ** 20).toFixed(1)} MiB`);
             }'
+      # a tag push publishes; a manual run publishes only from a tag, and only when asked to
       - name: Publish
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish
+        if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish)
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --provenance --access public
+        run: |
+          # a pre-release version (e.g. 1.2.0-beta.1) mustn't become `latest`
+          case "$(node -p 'require("./package.json").version')" in
+            *-*) npm publish --provenance --access public --tag next ;;
+            *) npm publish --provenance --access public ;;
+          esac
