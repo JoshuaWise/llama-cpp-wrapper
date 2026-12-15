@@ -44,6 +44,11 @@
         "clang-format": "clang-format -i src/native/*.cpp src/native/*.h",
         "pretest": "tsc",
         "test": "jest",
+        "test:stress": "tsc && jest --runInBand --testPathIgnorePatterns /node_modules/ -- test/stress",
+        "test:acceptance": "tsc && jest --runInBand --testPathIgnorePatterns /node_modules/ -- test/acceptance",
+        "test:asan": "tsc && node scripts/test-sanitized.mjs address",
+        "test:tsan": "tsc && node scripts/test-sanitized.mjs thread",
+        "test:ubsan": "tsc && node scripts/test-sanitized.mjs undefined",
         "clean": "rm -rf node_modules dist build"
     },
     "dependencies": {},
@@ -76,7 +81,8 @@
         ],
         "testPathIgnorePatterns": [
             "/node_modules/",
-            "/test/acceptance/"
+            "/test/acceptance/",
+            "/test/stress/"
         ]
     },
     "license": "MIT",

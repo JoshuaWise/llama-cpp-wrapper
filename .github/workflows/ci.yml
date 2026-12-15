@@ -43,7 +43,8 @@ jobs:
 
       - run: npm ci
 
-      - run: npm run build:native
+      # llama-server too, for the parity test
+      - run: npm run build:native -- --server
 
       - uses: actions/cache@v4
         with:

@@ -420,7 +420,7 @@ Exit: a written note of results, the list of required upstream patches, and eith
 
 Wire and test each requirement, in this order (each is small, because the mechanism already exists upstream): chat with tools; reasoning effort/budget/message and `endReasoning`; token counting; structured output on the chat prompt; checkpoints and prefix reuse on hybrid/SWA models; `-np` concurrency; embeddings; multimodal (image, audio, video); MTP.
 
-> **Status: implemented (awaiting review).**
+> **Status: done (clean after four review rounds).**
 >
 > - `test/native/features.test.ts` runs each requirement that a model small enough for CI can show, through the public API: Qwen3 0.6B for tool calls (and a tool-result round trip), reasoning on/off, the reasoning budget and its message, `endReasoning`, exact prompt token counts with tools, per-request sampling (DRY included), and a JSON-schema/grammar completion of the chat prompt that reuses its cached prefix; LFM2 (hybrid) for checkpoint rollback after an edited message; bge-small for embeddings (texts and token arrays); SmolVLM for images and video (a 1.7 KB solid-red MP4 fixture, decoded by a runtime `ffmpeg`; without one only that request fails); stories15M for concurrent slots, each with its own share of the context (an oversized prompt fails with `ContextSizeExceededError`, and a full context stops generation). `reasoning_effort: "none"` is shown on Qwen3.
 > - `--context-shift` is rejected, like `--sleep-idle-seconds`. Named effort levels, SWA models, audio, and MTP need larger models; the acceptance suite (Phase 5) covers them.

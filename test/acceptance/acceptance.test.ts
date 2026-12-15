@@ -1,0 +1,333 @@
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+	ChatMessage,
+	ChatRequest,
+	ContentPart,
+	Engine,
+	loadEngine,
+	Tool,
+} from '../../dist/index';
+import { solidPng } from '../native/png';
+
+// The real models the acceptance suite runs, read from the JSON file named by $LLAMA_CPP_WRAPPER_ACCEPTANCE. Every key
+// is optional; a model that isn't listed is reported and skipped.
+interface AcceptanceModels {
+	// chat models with tool calls and reasoning, by name (e.g. "qwen3.6", "qwen4", "gemma4", "gpt-oss")
+	readonly chat?: { readonly [name: string]: string };
+	// a hybrid (recurrent + attention) chat model, for checkpoint-based prefix reuse
+	readonly hybrid?: string;
+	readonly embedding?: string;
+	// a model with a projector that takes images and audio (and video, when ffmpeg is installed)
+	readonly multimodal?: { readonly model: string; readonly mmproj: string };
+	// a model with an MTP head (or an MTP sidecar file next to it)
+	readonly mtp?: string;
+	// extra engine arguments for every model, e.g. ["-c", "16384"]
+	readonly args?: ReadonlyArray<string>;
+}
+
+const configFile = process.env.LLAMA_CPP_WRAPPER_ACCEPTANCE;
+const config: AcceptanceModels = configFile
+	? JSON.parse(fs.readFileSync(configFile, 'utf8'))
+	: {};
+const extraArgs = [...(config.args ?? [])];
+
+jest.setTimeout(3_600_000);
+
+const describeIf = (value: unknown, name: string) => {
+	if (!value) console.warn(`acceptance: no "${name}" model configured; skipping`);
+	return value ? describe : describe.skip;
+};
+const text = (parts: ReadonlyArray<{ type: string; text: string }>, type: string) =>
+	parts
+		.filter((p) => p.type === type)
+		.map((p) => p.text)
+		.join('');
+
+const weatherTool: Tool = {
+	type: 'function',
+	function: {
+		name: 'get_weather',
+		description: 'Get the current weather for a city',
+		parameters: {
+			type: 'object',
+			properties: {
+				city: { type: 'string' },
+				unit: { type: 'string', enum: ['celsius', 'fahrenheit'] },
+			},
+			required: ['city'],
+		},
+	},
+};
+
+for (const [name, model] of Object.entries(config.chat ?? {})) {
+	describe(`chat model ${name}`, () => {
+		let engine: Engine;
+
+		beforeAll(async () => {
+			engine = await loadEngine({
+				model,
+				contextSize: 8192,
+				parallel: 1,
+				args: extraArgs,
+			});
+		});
+
+		afterAll(() => engine?.close());
+
+		it('parses tool calls in its native format into structured calls', async () => {
+			const result = await engine.chat({
+				messages: [
+					{
+						role: 'user',
+						content: 'What is the weather in Paris? Use the tool.',
+					},
+				],
+				tools: [weatherTool],
+				max_tokens: 2048,
+				temperature: 0,
+			});
+			expect(result.finishReason).toBe('tool_calls');
+			expect(result.toolCalls[0].function.name).toBe('get_weather');
+			expect(JSON.parse(result.toolCalls[0].function.arguments).city).toMatch(
+				/paris/i
+			);
+		});
+
+		it('separates reasoning from visible content', async () => {
+			const result = await engine.chat({
+				messages: [
+					{
+						role: 'user',
+						content:
+							'Is 391 a prime number? Think it through, then answer yes or no.',
+					},
+				],
+				max_tokens: 4096,
+				temperature: 0,
+			});
+			expect(text(result.parts, 'reasoning').length).toBeGreaterThan(0);
+			// 391 = 17 × 23
+			expect(text(result.parts, 'content')).toMatch(/\b(no|not)\b/i);
+		});
+
+		it('injects the budget message when the reasoning budget runs out', async () => {
+			const result = await engine.chat({
+				messages: [
+					{
+						role: 'user',
+						content:
+							'Prove that there are infinitely many primes, in detail.',
+					},
+				],
+				max_tokens: 512,
+				temperature: 0,
+				reasoning_budget_tokens: 32,
+				reasoning_budget_message: 'Thinking budget exhausted; answering now.',
+			});
+			expect(text(result.parts, 'reasoning')).toContain(
+				'Thinking budget exhausted; answering now.'
+			);
+			expect(text(result.parts, 'content').length).toBeGreaterThan(0);
+		});
+	});
+}
+
+describeIf(config.hybrid, 'hybrid')('hybrid model prefix reuse', () => {
+	it("doesn't re-evaluate the history on follow-up turns", async () => {
+		const engine = await loadEngine({
+			model: config.hybrid,
+			contextSize: 8192,
+			parallel: 1,
+			args: extraArgs,
+		});
+		try {
+			const messages: ChatMessage[] = [
+				{ role: 'system', content: 'You are concise.' },
+			];
+			const turn = async (content: string) => {
+				messages.push({ role: 'user', content });
+				const request: ChatRequest = {
+					messages,
+					max_tokens: 64,
+					temperature: 0,
+					id_slot: 0,
+				};
+				const result = await engine.chat(request);
+				messages.push({
+					role: 'assistant',
+					content: text(result.parts, 'content'),
+				});
+				return result;
+			};
+			await turn('Name a planet.');
+			await turn('Name another one.');
+			const third = await turn('And one more.');
+			expect(third.timings?.prompt_n).toBeLessThan(
+				(third.usage?.prompt_tokens ?? 0) / 2
+			);
+		} finally {
+			await engine.close();
+		}
+	});
+});
+
+describeIf(config.embedding, 'embedding')('embedding model', () => {
+	it('returns normalized vectors that rank related texts closer', async () => {
+		const engine = await loadEngine({
+			model: config.embedding,
+			embedding: true,
+			args: extraArgs,
+		});
+		try {
+			const [a, b, c] = await engine.embed([
+				'A cat sleeps on the sofa.',
+				'The kitten naps on the couch.',
+				'Tax law changed in 2024.',
+			]);
+			const dot = (x: Float32Array, y: Float32Array) =>
+				x.reduce((sum, v, i) => sum + v * y[i], 0);
+			expect(Math.sqrt(dot(a, a))).toBeCloseTo(1, 3);
+			expect(dot(a, b)).toBeGreaterThan(dot(a, c));
+		} finally {
+			await engine.close();
+		}
+	});
+});
+
+// A mono 16-bit PCM WAV of a sine tone.
+function sineWav(seconds: number, hz: number, rate = 16000): Buffer {
+	const samples = Math.floor(seconds * rate);
+	const data = Buffer.alloc(samples * 2);
+	for (let i = 0; i < samples; i++)
+		data.writeInt16LE(
+			Math.round(Math.sin((2 * Math.PI * hz * i) / rate) * 12000),
+			i * 2
+		);
+	const header = Buffer.alloc(44);
+	header.write('RIFF', 0);
+	header.writeUInt32LE(36 + data.length, 4);
+	header.write('WAVEfmt ', 8);
+	header.writeUInt32LE(16, 16);
+	header.writeUInt16LE(1, 20);
+	header.writeUInt16LE(1, 22);
+	header.writeUInt32LE(rate, 24);
+	header.writeUInt32LE(rate * 2, 28);
+	header.writeUInt16LE(2, 32);
+	header.writeUInt16LE(16, 34);
+	header.write('data', 36);
+	header.writeUInt32LE(data.length, 40);
+	return Buffer.concat([header, data]);
+}
+
+describeIf(config.multimodal, 'multimodal')('multimodal model', () => {
+	let engine: Engine;
+	const ask = (content: ContentPart[]) =>
+		engine.chat({
+			messages: [{ role: 'user', content }],
+			max_tokens: 256,
+			temperature: 0,
+			chat_template_kwargs: { enable_thinking: false },
+		});
+
+	beforeAll(async () => {
+		const { model, mmproj } = config.multimodal ?? { model: '', mmproj: '' };
+		engine = await loadEngine({
+			model,
+			mmproj,
+			contextSize: 8192,
+			parallel: 1,
+			args: extraArgs,
+		});
+	});
+
+	afterAll(() => engine?.close());
+
+	it('understands an image', async () => {
+		const url = `data:image/png;base64,${solidPng(128, 128, [0, 0, 255]).toString('base64')}`;
+		const result = await ask([
+			{ type: 'image_url', image_url: { url } },
+			{ type: 'text', text: 'What color is this image? One word.' },
+		]);
+		expect(text(result.parts, 'content')).toMatch(/blue/i);
+	});
+
+	it('takes audio input', async () => {
+		if (!engine.meta.modalities.audio)
+			return console.warn('acceptance: the multimodal model has no audio input');
+		const result = await ask([
+			{
+				type: 'input_audio',
+				input_audio: { data: sineWav(2, 440).toString('base64'), format: 'wav' },
+			},
+			{ type: 'text', text: 'Describe this audio in one sentence.' },
+		]);
+		expect(text(result.parts, 'content').length).toBeGreaterThan(0);
+		expect(result.usage?.prompt_tokens).toBeGreaterThan(20);
+	});
+
+	it('takes video input when ffmpeg is installed, and fails cleanly otherwise', async () => {
+		// video is decoded by a runtime ffmpeg (and ffprobe)
+		const hasFfmpeg = ['ffmpeg', 'ffprobe'].every(
+			(tool) => !spawnSync(tool, ['-version']).error
+		);
+		const video = hasFfmpeg
+			? fs.readFileSync(path.resolve('test/fixtures/red.mp4'))
+			: Buffer.from('not a video');
+		const request = ask([
+			{
+				type: 'input_video',
+				input_video: { url: `data:video/mp4;base64,${video.toString('base64')}` },
+			},
+			{ type: 'text', text: 'What color is this video? Answer with one word.' },
+		]);
+		if (hasFfmpeg && engine.meta.modalities.video) {
+			expect(text((await request).parts, 'content')).toMatch(/red/i);
+		} else {
+			await expect(request).rejects.toThrow();
+			// and the engine keeps working
+			expect(
+				(await ask([{ type: 'text', text: 'Say hi.' }])).parts.length
+			).toBeGreaterThan(0);
+		}
+	});
+});
+
+describeIf(config.mtp, 'mtp')('MTP speculative decoding', () => {
+	it('accepts drafts and reports the speedup', async () => {
+		const request: ChatRequest = {
+			messages: [
+				{ role: 'user', content: 'Count from 1 to 60, separated by commas.' },
+			],
+			max_tokens: 256,
+			temperature: 0,
+			chat_template_kwargs: { enable_thinking: false },
+		};
+		const run = async (speculative: boolean) => {
+			const engine = await loadEngine({
+				model: config.mtp,
+				contextSize: 4096,
+				parallel: 1,
+				speculative: speculative ? { type: 'draft-mtp' } : undefined,
+				args: extraArgs,
+			});
+			try {
+				return await engine.chat(request);
+			} finally {
+				await engine.close();
+			}
+		};
+		const plain = await run(false);
+		const mtp = await run(true);
+		expect(text(mtp.parts, 'content')).toBe(text(plain.parts, 'content'));
+		const accepted = Number(mtp.timings?.draft_n_accepted ?? 0);
+		expect(accepted).toBeGreaterThan(0);
+		const speedup =
+			Number(mtp.timings?.predicted_per_second)
+			/ Number(plain.timings?.predicted_per_second);
+		console.log(
+			`MTP: ${accepted}/${mtp.timings?.draft_n} drafts accepted, ${speedup.toFixed(2)}x generation speed`
+		);
+	});
+});
