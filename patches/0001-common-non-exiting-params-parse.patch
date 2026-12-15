@@ -1,8 +1,31 @@
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 84c4138..4fd8ccf 100644
+index 84c4138..33df23b 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -1310,6 +1310,29 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
+@@ -1297,6 +1297,22 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
+             common_params_print_completion(ctx_arg);
+             exit(0);
+         }
++        if (ctx_arg.params.version) {
++            llama_print_build_info(llama_version());
++            exit(0);
++        }
++        if (ctx_arg.params.cache_list) {
++            auto models = common_list_cached_models();
++            printf("number of models in cache: %zu\n", models.size());
++            for (size_t i = 0; i < models.size(); i++) {
++                printf("%4zu. %s\n", i + 1, models[i].to_string().c_str());
++            }
++            exit(0);
++        }
++        if (ctx_arg.params.list_devices) {
++            common_print_available_devices();
++            exit(0);
++        }
+         params.lr.init();
+     } catch (const std::invalid_argument & ex) {
+         fprintf(stderr, "%s\n", ex.what());
+@@ -1310,6 +1326,37 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
      return true;
  }
  
@@ -17,12 +40,20 @@ index 84c4138..4fd8ccf 100644
 +            error = "--help/--usage is not supported";
 +        } else if (ctx_arg.params.completion) {
 +            error = "--completion-bash is not supported";
++        } else if (ctx_arg.params.version) {
++            error = "--version is not supported";
++        } else if (ctx_arg.params.cache_list) {
++            error = "--cache-list is not supported";
++        } else if (ctx_arg.params.list_devices) {
++            error = "--list-devices is not supported";
 +        } else {
 +            params.lr.init();
 +            return true;
 +        }
 +    } catch (const std::exception & ex) {
 +        error = ex.what();
++    } catch (...) {
++        error = "unknown error";
 +    }
 +
 +    ctx_arg.params = params_org;
@@ -32,19 +63,71 @@ index 84c4138..4fd8ccf 100644
  static std::string list_builtin_chat_templates() {
      std::vector<const char *> supported_tmpl;
      int32_t res = llama_chat_builtin_templates(nullptr, 0);
+@@ -1441,21 +1488,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+     add_opt(common_arg(
+         {"--version"},
+         "show version and build info",
+-        [](common_params &) {
+-            llama_print_build_info(llama_version());
+-            exit(0);
++        [](common_params & params) {
++            params.version = true;
+         }
+     ));
+     add_opt(common_arg(
+         {"-cl", "--cache-list"},
+         "show list of models in cache",
+-        [](common_params &) {
+-            auto models = common_list_cached_models();
+-            printf("number of models in cache: %zu\n", models.size());
+-            for (size_t i = 0; i < models.size(); i++) {
+-                printf("%4zu. %s\n", i + 1, models[i].to_string().c_str());
+-            }
+-            exit(0);
++        [](common_params & params) {
++            params.cache_list = true;
+         }
+     ));
+     add_opt(common_arg(
+@@ -2732,9 +2773,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+     add_opt(common_arg(
+         {"--list-devices"},
+         "print list of available devices and exit",
+-        [](common_params &) {
+-            common_print_available_devices();
+-            exit(0);
++        [](common_params & params) {
++            params.list_devices = true;
+         }
+     ));
+     add_opt(common_arg(
 diff --git a/common/arg.h b/common/arg.h
-index 21c0924..e1432cb 100644
+index 21c0924..6e749b1 100644
 --- a/common/arg.h
 +++ b/common/arg.h
 @@ -128,6 +128,11 @@ struct common_params_context {
  //       this is a side-effect that should be avoided
  bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex, void(*print_usage)(int, char **) = nullptr);
  
-+// same as common_params_parse, but never prints or exits the process, for hosts that embed llama.cpp
-+// on failure, returns false, leaves params unchanged, and sets error
-+// --help/--usage and --completion-bash are reported as errors
++// same as common_params_parse, but never exits the process, for hosts that embed llama.cpp
++// options that print something and exit (--help, --version, --list-devices, ...) are reported as errors
++// on failure, returns false, sets error, and resets params to the example's defaults
 +bool common_params_parse_no_exit(int argc, char ** argv, common_params & params, llama_example ex, std::string & error);
 +
  // load all backends and print the list of available (non-CPU) devices to stdout
  void common_print_available_devices();
  
+diff --git a/common/common.h b/common/common.h
+index 84b507d..5acfa66 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -589,6 +589,9 @@ struct common_params {
+ 
+     bool usage             = false; // print usage
+     bool completion        = false; // print source-able completion script
++    bool version           = false; // print version and build info
++    bool cache_list        = false; // print list of models in cache
++    bool list_devices      = false; // print list of available devices
+     bool use_color         = false; // use color to distinguish generations and inputs
+     bool special           = false; // enable special token output
+     bool interactive       = false; // interactive mode

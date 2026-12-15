@@ -1,0 +1,50 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 33df23b..9c25062 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -225,9 +225,17 @@ std::vector<std::string> common_arg::get_env() const {
+ // utils
+ //
+ 
++// load the backends from the default search paths, unless some are loaded already
++// (same as llama_backend_init: a host that loaded the backends from its own location keeps exactly those)
++static void common_load_backends() {
++    if (!ggml_backend_reg_count()) {
++        ggml_backend_load_all();
++    }
++}
++
+ // Helper function to parse tensor buffer override strings
+ static void parse_tensor_buffer_overrides(const std::string & value, std::vector<llama_model_tensor_buft_override> & overrides) {
+-    ggml_backend_load_all();
++    common_load_backends();
+ 
+     std::map<std::string, ggml_backend_buffer_type_t> buft_list;
+     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+@@ -1153,7 +1161,7 @@ static std::vector<ggml_backend_dev_t> parse_device_list(const std::string & val
+     if (dev_names.size() == 1 && dev_names[0] == "none") {
+         devices.push_back(nullptr);
+     } else {
+-        ggml_backend_load_all();
++        common_load_backends();
+         for (const auto & device : dev_names) {
+             auto * dev = ggml_backend_dev_by_name(device.c_str());
+             if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+@@ -1170,7 +1178,7 @@ void common_print_available_devices() {
+     constexpr size_t MiB = 1024 * 1024;
+     std::vector<ggml_backend_dev_t> devices;
+ 
+-    ggml_backend_load_all();
++    common_load_backends();
+ 
+     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+         auto * dev = ggml_backend_dev_get(i);
+@@ -1196,7 +1204,7 @@ static void add_rpc_devices(const std::string & servers) {
+     if (rpc_servers.empty()) {
+         throw std::invalid_argument("no RPC servers specified");
+     }
+-    ggml_backend_load_all();
++    common_load_backends();
+     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
+     if (!rpc_reg) {
+         throw std::invalid_argument("failed to find RPC backend");

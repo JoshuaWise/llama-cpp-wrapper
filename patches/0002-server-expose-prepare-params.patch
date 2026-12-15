@@ -1,12 +1,12 @@
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 5fddbbf..fbc7b0b 100644
+index 5fddbbf..fbc1040 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -5308,6 +5308,50 @@ struct server_res_generator : server_res_spipe {
      }
  };
  
-+void server_context_prepare_params(common_params & params, bool is_router) {
++void server_prepare_params(common_params & params, bool is_router) {
 +    if (!is_router) {
 +        // validate batch size for embeddings
 +        // embeddings require all tokens to be processed in a single ubatch
@@ -54,7 +54,7 @@ index 5fddbbf..fbc7b0b 100644
      impl->callback_state = std::move(callback);
  }
 diff --git a/tools/server/server-context.h b/tools/server/server-context.h
-index 25b8e23..74d9036 100644
+index 25b8e23..0cef9f4 100644
 --- a/tools/server/server-context.h
 +++ b/tools/server/server-context.h
 @@ -62,6 +62,10 @@ struct server_context_meta {
@@ -63,16 +63,23 @@ index 25b8e23..74d9036 100644
  
 +// adjust parsed params the way llama-server does before loading a model (auto n_parallel, embeddings batch size,
 +// KV pool sizing, model alias); hosts that embed server_context call this before load_model()
-+void server_context_prepare_params(common_params & params, bool is_router = false);
++void server_prepare_params(common_params & params, bool is_router = false);
 +
  struct server_context {
      std::unique_ptr<server_context_impl> impl;
  
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index 73762dd..2668dee 100644
+index 73762dd..2953297 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -134,47 +134,7 @@ static bool server_prepare_params(common_params & params, server_role_type role_
+@@ -128,53 +128,13 @@ static server_role_type server_role_detect(const common_params & params, server_
+ }
+ 
+ // adjust the params for the role; returns false on a configuration error
+-static bool server_prepare_params(common_params & params, server_role_type role_type) {
++static bool server_prepare_role_params(common_params & params, server_role_type role_type) {
+     if (role_type != SERVER_ROLE_ROUTER && !params.service_sock.empty()) {
+         SRV_ERR("%s", "--service-sock needs router mode, remove the model options (-m, -hf, ...) and spawn models through the service\n");
          return false;
      }
  
@@ -117,7 +124,16 @@ index 73762dd..2668dee 100644
 -    if (params.model_alias.empty() && !model_name.empty()) {
 -        params.model_alias.insert(model_name);
 -    }
-+    server_context_prepare_params(params, role_type == SERVER_ROLE_ROUTER);
++    server_prepare_params(params, role_type == SERVER_ROLE_ROUTER);
  
      // check early, so a missing llama-connect fails-fast
      if (params.server_connect) {
+@@ -973,7 +933,7 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
+     // device enumeration for them and the CUDA primary context stays uncreated
+     common_params_print_info(params, role_type == SERVER_ROLE_INSTANCE);
+ 
+-    if (!server_prepare_params(params, role_type)) {
++    if (!server_prepare_role_params(params, role_type)) {
+         return 1;
+     }
+ 

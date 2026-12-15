@@ -1,21 +1,93 @@
+diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
+index e956d04..0c328e1 100644
+--- a/tests/test-server-component.cpp
++++ b/tests/test-server-component.cpp
+@@ -485,12 +485,12 @@ static void test_server_response_terminate(testing & t) {
+     server_response queue_results;
+ 
+     // task loop is not running, so no result will ever be sent
+-    server_response_reader rd(queue_tasks, queue_results, 1);
++    server_response_reader rd(queue_tasks, queue_results, std::chrono::seconds(1));
+     post_completion(rd);
+     queue_results.terminate();
+     t.assert_true("waiting reader gets an error", is_unavailable(rd.next(stop_now)));
+ 
+-    server_response_reader rd_late(queue_tasks, queue_results, 1);
++    server_response_reader rd_late(queue_tasks, queue_results, std::chrono::seconds(1));
+     post_completion(rd_late);
+     t.assert_true("reader added later gets an error", is_unavailable(rd_late.next(stop_now)));
+ }
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index fbc1040..98e6a17 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -45,7 +45,8 @@
+ #include <windows.h>
+ #endif
+ 
+-constexpr int HTTP_POLLING_SECONDS = 1;
++// how often a waiting request checks whether its client has gone away (and cancels its tasks)
++constexpr std::chrono::milliseconds HTTP_POLLING_INTERVAL{50};
+ 
+ static common_speculative_output_limits server_output_limits(const common_params & params) {
+     if (!params.mmproj.path.empty()) {
+@@ -5077,7 +5078,7 @@ private:
+     }
+ 
+     server_response_reader get_response_reader() {
+-        return server_response_reader(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
++        return server_response_reader(queue_tasks, queue_results, HTTP_POLLING_INTERVAL);
+     }
+ 
+     //
+@@ -5285,7 +5286,7 @@ struct server_res_generator : server_res_spipe {
+     server_response_reader rd;
+     server_queue * queue_awake = nullptr; // set while this response keeps the server awake
+     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
+-            : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
++            : rd(queue_tasks, queue_results, HTTP_POLLING_INTERVAL) {
+         // fast path in case sleeping is disabled
+         bypass_sleep |= sleep_idle_seconds < 0;
+         if (!bypass_sleep) {
+@@ -6301,7 +6302,7 @@ void server_routes::init_routes() {
+         };
+ 
+         auto post_control = [&](server_control_action action, std::vector<float> && audio) {
+-            server_response_reader ctl(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
++            server_response_reader ctl(queue_tasks, queue_results, HTTP_POLLING_INTERVAL);
+             server_task task(SERVER_TASK_TYPE_CONTROL);
+             task.id                     = ctl.get_new_id();
+             task.params.control_action  = action;
+diff --git a/tools/server/server-models.cpp b/tools/server/server-models.cpp
+index e2228b9..27c3ec5 100644
+--- a/tools/server/server-models.cpp
++++ b/tools/server/server-models.cpp
+@@ -2216,8 +2216,7 @@ struct server_models_sse_client {
+     // note: if one error is received, it will stop further processing and return error result
+     server_task_result_ptr next(const std::function<bool()> & should_stop) {
+         while (true) {
+-            static const int http_polling_seconds = 1; // check should_stop every 1 second
+-            server_task_result_ptr result = queue_results.recv_with_timeout({client_id}, http_polling_seconds);
++            server_task_result_ptr result = queue_results.recv_with_timeout({client_id}, std::chrono::seconds(1)); // check should_stop every 1 second
+             if (result == nullptr) {
+                 // timeout, check stop condition
+                 if (should_stop()) {
 diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
-index 108134b..8d79885 100644
+index 108134b..3c3131f 100644
 --- a/tools/server/server-queue.cpp
 +++ b/tools/server/server-queue.cpp
-@@ -462,7 +462,11 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
+@@ -461,8 +461,8 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
+     // should never reach here
  }
  
- server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout) {
+-server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout) {
 -    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
-+    return recv_with_timeout(id_tasks, std::chrono::milliseconds(std::chrono::seconds(timeout)));
-+}
-+
 +server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, std::chrono::milliseconds timeout) {
 +    const auto deadline = std::chrono::steady_clock::now() + timeout;
      while (true) {
          std::unique_lock<std::mutex> lock(mutex_results);
  
-@@ -566,7 +570,7 @@ bool server_response_reader::has_next() const {
+@@ -566,7 +566,7 @@ bool server_response_reader::has_next() const {
  // note: if one error is received, it will stop further processing and return error result
  server_task_result_ptr server_response_reader::next(const std::function<bool()> & should_stop) {
      while (true) {
@@ -25,7 +97,7 @@ index 108134b..8d79885 100644
              // timeout, check stop condition
              if (should_stop()) {
 diff --git a/tools/server/server-queue.h b/tools/server/server-queue.h
-index 3d4c77c..1e5d89a 100644
+index 3d4c77c..ad633ed 100644
 --- a/tools/server/server-queue.h
 +++ b/tools/server/server-queue.h
 @@ -2,6 +2,7 @@
@@ -36,15 +108,19 @@ index 3d4c77c..1e5d89a 100644
  #include <condition_variable>
  #include <deque>
  #include <exception>
-@@ -188,6 +189,7 @@ public:
-     // same as recv(), but have timeout in seconds
+@@ -185,9 +186,9 @@ public:
+     // after terminate(), return the pending results first, then an ERROR_TYPE_UNAVAILABLE error
+     server_task_result_ptr recv(const std::unordered_set<int> & id_tasks);
+ 
+-    // same as recv(), but have timeout in seconds
++    // same as recv(), but with a timeout
      // if timeout is reached, nullptr is returned
-     server_task_result_ptr recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout);
+-    server_task_result_ptr recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout);
 +    server_task_result_ptr recv_with_timeout(const std::unordered_set<int> & id_tasks, std::chrono::milliseconds timeout);
  
      // single-task version of recv()
      server_task_result_ptr recv(int id_task);
-@@ -212,15 +214,15 @@ struct server_response_reader {
+@@ -212,15 +213,15 @@ struct server_response_reader {
      server_response & queue_results;
      size_t received_count = 0;
      bool cancelled = false;
@@ -64,46 +140,6 @@ index 3d4c77c..1e5d89a 100644
      ~server_response_reader() {
          stop();
      }
-diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
---- a/tools/server/server-context.cpp
-+++ b/tools/server/server-context.cpp
-@@ -45,7 +45,8 @@
- #include <windows.h>
- #endif
- 
--constexpr int HTTP_POLLING_SECONDS = 1;
-+// how often a waiting request checks whether its client has gone away (and cancels its tasks)
-+constexpr std::chrono::milliseconds HTTP_POLLING_INTERVAL{50};
- 
- static common_speculative_output_limits server_output_limits(const common_params & params) {
-     if (!params.mmproj.path.empty()) {
-@@ -5077,7 +5078,7 @@
-     }
- 
-     server_response_reader get_response_reader() {
--        return server_response_reader(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
-+        return server_response_reader(queue_tasks, queue_results, HTTP_POLLING_INTERVAL);
-     }
- 
-     //
-@@ -5285,7 +5286,7 @@
-     server_response_reader rd;
-     server_queue * queue_awake = nullptr; // set while this response keeps the server awake
-     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
--            : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
-+            : rd(queue_tasks, queue_results, HTTP_POLLING_INTERVAL) {
-         // fast path in case sleeping is disabled
-         bypass_sleep |= sleep_idle_seconds < 0;
-         if (!bypass_sleep) {
-@@ -6301,7 +6302,7 @@
-         };
- 
-         auto post_control = [&](server_control_action action, std::vector<float> && audio) {
--            server_response_reader ctl(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
-+            server_response_reader ctl(queue_tasks, queue_results, HTTP_POLLING_INTERVAL);
-             server_task task(SERVER_TASK_TYPE_CONTROL);
-             task.id                     = ctl.get_new_id();
-             task.params.control_action  = action;
 diff --git a/tools/server/server-realtime.cpp b/tools/server/server-realtime.cpp
 index f058427..40aa7ab 100644
 --- a/tools/server/server-realtime.cpp
@@ -126,3 +162,16 @@ index f058427..40aa7ab 100644
          {
              server_task task(SERVER_TASK_TYPE_REALTIME);
              task.id                       = rd.get_new_id();
+diff --git a/tools/server/server-tools.cpp b/tools/server/server-tools.cpp
+index 22d91b2..ea57aea 100644
+--- a/tools/server/server-tools.cpp
++++ b/tools/server/server-tools.cpp
+@@ -3262,7 +3262,7 @@ void server_tools::setup_tasks_routes() {
+                 return true;
+             }
+             for (int idle = 0; ; idle++) {
+-                server_task_result_ptr result = client->events.recv_with_timeout({client->id}, 1);
++                server_task_result_ptr result = client->events.recv_with_timeout({client->id}, std::chrono::seconds(1));
+                 if (req.should_stop()) {
+                     return false;
+                 }
