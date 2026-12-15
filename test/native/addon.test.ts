@@ -42,7 +42,29 @@ function inspect(tool: string, args: string[]): string {
 describe('native addon', () => {
 	it('exports the llama.cpp build it was compiled from', () => {
 		const { llamaCppTag } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-		expect(llamaCppBuild).toMatch(new RegExp(`^${llamaCppTag} \\([0-9a-f]{7}\\)$`));
+		// the commit a ref names in the submodule, or '' if it has none (a shallow checkout may lack the tag)
+		const revParse = (ref: string) =>
+			spawnSync(
+				'git',
+				[
+					'-C',
+					'deps/llama.cpp',
+					'rev-parse',
+					'--verify',
+					'-q',
+					`${ref}^{commit}`,
+				],
+				{
+					encoding: 'utf8',
+				}
+			).stdout.trim();
+		const head = revParse('HEAD');
+		// an --unpinned build (any other commit, e.g. upstream master) has no release number
+		const pinned = revParse(llamaCppTag) === head;
+		expect(head).not.toBe('');
+		expect(llamaCppBuild).toBe(
+			`${pinned ? llamaCppTag : 'b0'} (${head.slice(0, 7)})`
+		);
 	});
 
 	it('loads the CPU and GPU backends from its own directory', () => {

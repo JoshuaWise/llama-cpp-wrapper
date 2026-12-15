@@ -1,1 +1,120 @@
 # llama-cpp-wrapper
+
+A Node.js native addon that runs [llama.cpp](https://github.com/ggml-org/llama.cpp)'s own server engine in-process, without HTTP. Requests and responses are exactly `llama-server`'s OpenAI-compatible JSON, so every model architecture, chat template, tool-call format, reasoning format, sampler, and multimodal input that llama.cpp supports works here with no code in this package.
+
+- **Prebuilt, nothing compiled at install.** One package with binaries for macOS arm64 (Metal), Linux x64 and Linux arm64 (Vulkan). No install scripts, no downloads.
+- **GPU-only.** Models, their KV caches, and multimodal projectors always run fully on a GPU. Loading fails with `NoGpuError` if that's impossible; there's no CPU fallback. (llama.cpp still runs host-side work such as sampling on the CPU.)
+- **Node.js ≥ 24.**
+
+## Usage
+
+```js
+const { loadEngine } = require('llama-cpp-wrapper');
+
+const engine = await loadEngine({ model: 'Qwen3-8B-Q4_K_M.gguf', contextSize: 16384 });
+try {
+	const result = await engine.chat({
+		messages: [{ role: 'user', content: 'What is the weather in Paris?' }],
+		tools: [{ type: 'function', function: { name: 'get_weather', parameters: { type: 'object', properties: { city: { type: 'string' } } } } }],
+		temperature: 0.6,
+		max_tokens: 1024,
+	});
+	console.log(result.parts); // [{ type: 'reasoning', text: '…' }, { type: 'content', text: '…' }]
+	console.log(result.toolCalls, result.finishReason, result.usage);
+} finally {
+	await engine.close();
+}
+```
+
+`loadEngine(options, signal?)` takes llama-server's command-line arguments (`args`) plus optional typed shorthands for common ones (`model`, `contextSize`, `cacheTypeK`/`cacheTypeV`, `loadMode`, `mmproj`, `parallel`, `kvUnified`, `embedding`, `pooling`, `speculative`, `ropeScaling`, `overrideKv`, `contextCheckpoints`, `checkpointMinStep`, `reasoningBudget`, `reasoningBudgetMessage`, `chatTemplateKwargs`). Any llama-server flag works in `args`; they come last, so they win. A few are rejected: anything that would place model work on the CPU (`-ngl` counts, `--cpu-moe`, `-ot …=CPU`, `--no-kv-offload`, …, rejected with `NoGpuError`), model downloads (`-hf`, `-mu`, …), `--context-shift` (a full context stops generation instead), and `--sleep-idle-seconds` (close the engine to free its memory).
+
+MTP speculative decoding is `speculative: { type: 'draft-mtp' }` for a model whose file carries its MTP head (e.g. Qwen3.5 converted with the head), plus `draftModel` when the head is a separate file (e.g. Gemma 4's `mtp-*.gguf`). Only `-hf` downloads find a separate head automatically.
+
+An `Engine` has:
+
+| Method | Route | |
+| --- | --- | --- |
+| `chat(body, { signal, onChunk })` | `/v1/chat/completions` | Streams internally; returns reasoning and content parts in order, tool calls, finish reason, usage, timings. Aborting rejects with an `AbortError` whose `partial` holds the output so far. |
+| `complete(body, { signal })` | `/completion` | Raw prompt; with `json_schema` or `grammar` for constrained output. |
+| `countChatTokens(body)` | `/v1/chat/completions/input_tokens` | The exact prompt size of a chat request. |
+| `applyTemplate(body)` | `/apply-template` | The rendered chat prompt (continue it with `complete()` on the same `id_slot` to reuse the cached prefix). |
+| `tokenize(text, opts)`, `detokenize(tokens)` | `/tokenize`, `/detokenize` | |
+| `embed(inputs)` | `/v1/embeddings` | Normalized vectors (load with `embedding: true`). |
+| `endReasoning(id)` | `/control` | Ends an in-flight completion's reasoning (the request needs `reasoning_control: true`). |
+| `request(route, body, opts)` | any of the above | The escape hatch: raw bodies in, parsed JSON out. |
+| `close()` | | Stops in-flight work and frees the model; resolves once memory is returned and every in-flight request has settled. Requests it stops reject with a `LlamaCppError` of type `unavailable_error`. |
+
+Errors are `LlamaCppError { status, type, message }` (llama-server's error types), with `ContextSizeExceededError { promptTokens, contextSize }` for prompts that don't fit and `NoGpuError` when an engine can't run entirely on a GPU.
+
+### Entry points
+
+`require('llama-cpp-wrapper')` picks the host platform's binary. For bundlers and single-executable builds, import the platform's own entry point (`llama-cpp-wrapper/darwin-arm64`, `/linux-x64`, `/linux-arm64`): it loads exactly one `.node` file with a literal `require`, and that file finds its shared libraries next to itself, so its directory can be extracted anywhere.
+
+### Linux requirements
+
+The Vulkan backend needs the system's Vulkan loader (`libvulkan.so.1`) and a GPU driver; neither is bundled. Without them, loading fails with a `NoGpuError` naming the missing library. `--device` picks a specific GPU.
+
+## Building from source
+
+```sh
+git clone --recurse-submodules https://github.com/JoshuaWise/llama-cpp-wrapper
+cd llama-cpp-wrapper
+npm ci
+npm run build:native            # builds for the host and stages prebuilds/<platform>/
+npm run build:native -- --cuda  # also builds the CUDA backend (needs the CUDA toolkit)
+```
+
+Other options: `--debug`, `--sanitize=address|thread|undefined`, `--server` (also builds `llama-server`, for the parity tests), and `-- -DOPTION=value` to pass CMake options through. Other Unix-like systems can build this way too; use the `llama-cpp-wrapper` entry point there.
+
+## Testing
+
+```sh
+npm run fetch-test-models   # tiny GGUF models, verified by SHA-256
+npm test                    # unit tests, native integration tests, and parity with llama-server
+npm run test:stress         # load/generate/close cycles, cancellation, memory return
+npm run test:acceptance     # real models listed in the JSON file named by $LLAMA_CPP_WRAPPER_ACCEPTANCE
+npm run test:asan           # also test:tsan, test:ubsan: the native and stress tests on a sanitizer build
+```
+
+The acceptance config lists whichever models you have, e.g. `{"chat": {"qwen3.5": "/models/Qwen3.5-9B-Q4_K_M.gguf"}, "mtp": {"gemma4": {"model": "/models/gemma-4-E2B-it.gguf", "draftModel": "/models/mtp-gemma-4-E2B-it.gguf"}}, "args": ["-c", "16384"]}`; see `test/acceptance/acceptance.test.ts` for every key.
+
+The native tests need a GPU. On a Linux machine without one, install Mesa's software Vulkan driver (lavapipe) and select it with llama.cpp's own `GGML_VK_VISIBLE_DEVICES=0`: the tests then run through the real Vulkan backend, slowly. There's deliberately no CPU mode.
+
+## Adding a feature
+
+Cheapest first:
+
+1. **It's a llama.cpp CLI/server flag:** pass it in `args`. Optionally add a typed shorthand to `src/ts/options.ts`.
+2. **It's a request field** (a sampler, a template kwarg, a reasoning option): put it in the request body. Optionally add it to `src/ts/types.ts`.
+3. **It's a server route:** one line in `src/native/routes.cpp`, one method in `src/ts/engine.ts`.
+4. **It's in llama.cpp but not behind the server** (e.g. reading GGUF metadata without loading a model): a small native function that calls the upstream function and returns JSON, plus a TypeScript wrapper. It calls upstream logic; it never re-implements it.
+5. **llama.cpp can't do it:** contribute it upstream.
+
+## How it works
+
+The addon links llama.cpp's `server-context` library, parses an engine's arguments with llama.cpp's own argument parser, and calls `server_routes` handlers directly with request bodies, streaming their output back through thread-safe functions. Each engine has a loop thread, and each request its own thread.
+
+The bridge depends on these llama.cpp internals (not the stable C API), confined to `src/native/engine.cpp`, `args.cpp`, `request.cpp`, and `routes.cpp`:
+
+- `server_context::{load_model, start_loop, terminate, get_meta}` and `server_prepare_params()`
+- `server_routes`: its constructor, `update_meta()`, and the handler members
+- `server_http_req` / `server_http_res` (`next()`, `on_complete()`)
+- `common_params` and `common_params_parse_no_exit()`
+
+A nightly CI job builds against llama.cpp `master` and opens an issue when these change.
+
+### Upstream patches
+
+`patches/` holds small patches applied to the submodule at build time, each meant to be upstreamed (the goal is an empty directory): a non-exiting argument parser, `server_prepare_params()` exposed from `server-context`, sub-second cancellation polling, keeping a host's already-loaded backends, a chainable load-progress callback (so loads can be cancelled), a thread-safe log scope for `--fit`, thread-safe date formatting and log verbosity, and a race-free queue start.
+
+### Updating llama.cpp
+
+```sh
+node scripts/bump-llama-cpp.mjs b13400   # a llama.cpp release tag
+```
+
+It moves the submodule, stops if a patch no longer applies or is upstream now (update or delete it, then re-run), regenerates `THIRD_PARTY_LICENSES`, rebuilds, and runs the tests. CI opens a pull request like this for each new llama.cpp release.
+
+## License
+
+MIT. The prebuilt binaries include llama.cpp and the third-party code it compiles in; see `THIRD_PARTY_LICENSES`.

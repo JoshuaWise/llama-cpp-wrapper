@@ -1,0 +1,87 @@
+name: Upstream
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+jobs:
+  # Builds and tests against llama.cpp master, so a change to the internals the bridge uses shows up before a bump.
+  master:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libvulkan-dev mesa-vulkan-drivers
+      - name: Move llama.cpp to master
+        run: |
+          git -C deps/llama.cpp fetch --depth=1 origin master
+          git -C deps/llama.cpp checkout FETCH_HEAD
+      - run: npm ci
+      - run: npm run build:native -- --unpinned --server
+      - run: node scripts/fetch-test-models.mjs
+      - run: npm test -- --runInBand
+        env:
+          GGML_VK_VISIBLE_DEVICES: '0'
+      - name: Report the breakage
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create upstream-break --color B60205 --force
+          if [ -z "$(gh issue list --label upstream-break --state open --json number --jq '.[].number')" ]; then
+            gh issue create --label upstream-break --title "llama.cpp master breaks the build or tests" \
+              --body "The nightly build against llama.cpp master failed: $RUN_URL"
+          fi
+
+  # Opens a pull request moving the submodule to each new llama.cpp release tag.
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Find the latest llama.cpp release
+        id: latest
+        run: |
+          latest=$(git ls-remote --tags --refs https://github.com/ggml-org/llama.cpp 'b*' | sed 's|.*refs/tags/||' | sort -V | tail -1)
+          current=$(node -p 'require("./package.json").llamaCppTag')
+          echo "tag=$latest" >> "$GITHUB_OUTPUT"
+          [ "$latest" != "$current" ] && echo "newer=true" >> "$GITHUB_OUTPUT" || true
+      - if: steps.latest.outputs.newer == 'true'
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libvulkan-dev mesa-vulkan-drivers
+      - if: steps.latest.outputs.newer == 'true'
+        run: npm ci
+      - if: steps.latest.outputs.newer == 'true'
+        run: node scripts/bump-llama-cpp.mjs ${{ steps.latest.outputs.tag }}
+        env:
+          GGML_VK_VISIBLE_DEVICES: '0'
+      - if: steps.latest.outputs.newer == 'true'
+        name: Open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.latest.outputs.tag }}
+        run: |
+          branch="bump/llama-cpp-$TAG"
+          git ls-remote --exit-code origin "refs/heads/$branch" && exit 0
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          git checkout -b "$branch"
+          git add deps/llama.cpp package.json THIRD_PARTY_LICENSES
+          git commit -m "Bump llama.cpp to $TAG"
+          git push origin "$branch"
+          gh pr create --title "Bump llama.cpp to $TAG" --body "Moves deps/llama.cpp to $TAG; the build and tests passed."
