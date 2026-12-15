@@ -21,8 +21,11 @@ interface AcceptanceModels {
 	readonly embedding?: string;
 	// a model with a projector that takes images and audio (and video, when ffmpeg is installed)
 	readonly multimodal?: { readonly model: string; readonly mmproj: string };
-	// a model with an MTP head (or an MTP sidecar file next to it)
-	readonly mtp?: string;
+	// models with MTP heads, by name: bundled in the model file, or in a separate file given as draftModel (e.g.
+	// Gemma 4's mtp-*.gguf)
+	readonly mtp?: {
+		readonly [name: string]: { readonly model: string; readonly draftModel?: string };
+	};
 	// extra engine arguments for every model, e.g. ["-c", "16384"]
 	readonly args?: ReadonlyArray<string>;
 }
@@ -295,39 +298,57 @@ describeIf(config.multimodal, 'multimodal')('multimodal model', () => {
 });
 
 describeIf(config.mtp, 'mtp')('MTP speculative decoding', () => {
-	it('accepts drafts and reports the speedup', async () => {
-		const request: ChatRequest = {
-			messages: [
-				{ role: 'user', content: 'Count from 1 to 60, separated by commas.' },
-			],
-			max_tokens: 256,
-			temperature: 0,
-			chat_template_kwargs: { enable_thinking: false },
-		};
-		const run = async (speculative: boolean) => {
-			const engine = await loadEngine({
-				model: config.mtp,
+	const request: ChatRequest = {
+		messages: [{ role: 'user', content: 'Count from 1 to 60, separated by commas.' }],
+		max_tokens: 256,
+		temperature: 0,
+		chat_template_kwargs: { enable_thinking: false },
+	};
+
+	for (const [name, { model, draftModel }] of Object.entries(config.mtp ?? {})) {
+		const load = (speculative: boolean) =>
+			loadEngine({
+				model,
 				contextSize: 4096,
 				parallel: 1,
-				speculative: speculative ? { type: 'draft-mtp' } : undefined,
+				speculative: speculative ? { type: 'draft-mtp', draftModel } : undefined,
 				args: extraArgs,
 			});
-			try {
-				return await engine.chat(request);
-			} finally {
-				await engine.close();
-			}
-		};
-		const plain = await run(false);
-		const mtp = await run(true);
-		expect(text(mtp.parts, 'content')).toBe(text(plain.parts, 'content'));
-		const accepted = Number(mtp.timings?.draft_n_accepted ?? 0);
-		expect(accepted).toBeGreaterThan(0);
-		const speedup =
-			Number(mtp.timings?.predicted_per_second)
-			/ Number(plain.timings?.predicted_per_second);
-		console.log(
-			`MTP: ${accepted}/${mtp.timings?.draft_n} drafts accepted, ${speedup.toFixed(2)}x generation speed`
-		);
-	});
+
+		it(`${name} (${draftModel ? 'separate' : 'bundled'} head) accepts drafts without changing greedy output`, async () => {
+			const run = async (speculative: boolean) => {
+				const engine = await load(speculative);
+				try {
+					return await engine.chat(request);
+				} finally {
+					await engine.close();
+				}
+			};
+			const plain = await run(false);
+			const mtp = await run(true);
+			expect(text(mtp.parts, 'content')).toBe(text(plain.parts, 'content'));
+			const accepted = Number(mtp.timings?.draft_n_accepted ?? 0);
+			expect(accepted).toBeGreaterThan(0);
+			const speedup =
+				Number(mtp.timings?.predicted_per_second)
+				/ Number(plain.timings?.predicted_per_second);
+			console.log(
+				`MTP ${name}: ${accepted}/${mtp.timings?.draft_n} drafts accepted, ${speedup.toFixed(2)}x generation speed`
+			);
+		});
+
+		it(`${name} closes cleanly while drafting`, async () => {
+			const engine = await load(true);
+			let chunks = 0;
+			let closing: Promise<void> | undefined;
+			const pending = engine.chat(request, {
+				onChunk: () => {
+					if (++chunks === 8) closing = engine.close();
+				},
+			});
+			await expect(pending).rejects.toMatchObject({ type: 'unavailable_error' });
+			expect(chunks).toBeGreaterThanOrEqual(8);
+			await closing;
+		});
+	}
 });
