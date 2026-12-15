@@ -1,21 +1,5 @@
-# ThreadSanitizer suppressions for `npm run test:tsan`.
-
-# Node and V8 aren't instrumented, so TSan can't see their own synchronization.
-race:v8::internal::
-race:v8::base::
-race:cppgc::internal::
-race:node::
-race:uv_
-race:absl::
-
-# ffmpeg and ffprobe, which mtmd runs to decode video, inherit the preloaded runtime without being instrumented, so
-# TSan sees their threads' synchronization only partly
-race:libavcodec.so
-race:libavutil.so
-race:libavformat.so
-race:libavfilter.so
-race:libswscale.so
-race:libswresample.so
+# ThreadSanitizer suppressions for `npm run test:tsan`. Uninstrumented code (Node, V8, ffmpeg) is ignored through
+# TSAN_OPTIONS=ignore_noninstrumented_modules=1 instead of being listed here.
 
 # Benign races inside llama.cpp, reviewed and left upstream:
 # - every server_context constructor sets mtmd's process-wide logger to the same callback

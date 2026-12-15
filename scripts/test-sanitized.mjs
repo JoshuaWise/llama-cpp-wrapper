@@ -2,6 +2,8 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
+const root = path.resolve(import.meta.dirname, '..');
+
 const usage =
 	'usage: test-sanitized.mjs <address|thread|undefined> [jest arguments]\n'
 	+ 'Builds the addon with the sanitizer (staging it into prebuilds/), runs the native and stress tests (or the given\n'
@@ -28,13 +30,13 @@ const SANITIZERS = {
 				? 'libclang_rt.tsan_osx_dynamic.dylib'
 				: 'libtsan.so',
 		env: {
-			TSAN_OPTIONS: `suppressions=${path.resolve('test/tsan.supp')}:halt_on_error=1:report_signal_unsafe=0`,
+			TSAN_OPTIONS: `suppressions=${path.join(root, 'test', 'tsan.supp')}:halt_on_error=1:report_signal_unsafe=0:ignore_noninstrumented_modules=1`,
 		},
 	},
 	undefined: {
 		library: null,
 		env: {
-			UBSAN_OPTIONS: `suppressions=${path.resolve('test/ubsan.supp')}:print_stacktrace=1:halt_on_error=1`,
+			UBSAN_OPTIONS: `suppressions=${path.join(root, 'test', 'ubsan.supp')}:print_stacktrace=1:halt_on_error=1`,
 		},
 	},
 };
@@ -49,6 +51,7 @@ const { library, env } = SANITIZERS[sanitizer];
 // Runs a command with inherited output; returns its exit status (1 if it was killed by a signal).
 function run(command, args, extraEnv = {}) {
 	const result = spawnSync(command, args, {
+		cwd: root,
 		stdio: 'inherit',
 		env: { ...process.env, ...extraEnv },
 	});
@@ -58,13 +61,17 @@ function run(command, args, extraEnv = {}) {
 	return result.status ?? 1;
 }
 
-// The path of the sanitizer runtime that the C compiler links against.
+// The path of the sanitizer runtime that the C compiler links against. Apple's clang keeps its runtimes in its
+// resource directory, where -print-file-name doesn't look.
 function runtimePath(name) {
-	const result = spawnSync(process.env.CC || 'cc', [`-print-file-name=${name}`], {
-		encoding: 'utf8',
-	});
-	const file = result.stdout?.trim();
-	if (result.status !== 0 || !file || !path.isAbsolute(file)) {
+	const compiler = process.env.CC || 'cc';
+	const ask = (arg) =>
+		spawnSync(compiler, [arg], { encoding: 'utf8' }).stdout?.trim() ?? '';
+	const file =
+		process.platform === 'darwin'
+			? path.join(ask('-print-resource-dir'), 'lib', 'darwin', name)
+			: ask(`-print-file-name=${name}`);
+	if (!path.isAbsolute(file) || !fs.existsSync(file)) {
 		throw new Error(
 			`can't find the sanitizer runtime ${name} (set CC to the compiler the build uses)`
 		);
@@ -74,28 +81,38 @@ function runtimePath(name) {
 
 // The libraries staged for this platform, addon included.
 function stagedLibraries() {
-	const dir = path.resolve('prebuilds', `${process.platform}-${process.arch}`);
+	const dir = path.join(root, 'prebuilds', `${process.platform}-${process.arch}`);
 	return fs
 		.readdirSync(dir)
 		.filter((name) => /\.(so(\.\d+)*|node)$/.test(name))
 		.map((name) => path.join(dir, name));
 }
 
-const buildScript = path.resolve('scripts/build-native.mjs');
+const buildScript = path.join(root, 'scripts', 'build-native.mjs');
 // the release build is restored the way it was: with llama-server for the parity tests, if it had it
 const hadServer = fs.existsSync(
-	path.resolve('build', `${process.platform}-${process.arch}`, 'bin', 'llama-server')
+	path.join(root, 'build', `${process.platform}-${process.arch}`, 'bin', 'llama-server')
 );
-// One CPU backend instead of every CPU variant: inference runs on the GPU, and GCC crashes compiling some variants
-// with UBSan
-let status = run(process.execPath, [
-	buildScript,
-	`--sanitize=${sanitizer}`,
-	'-DGGML_CPU_ALL_VARIANTS=OFF',
-]);
-if (status === 0) {
-	try {
-		const runtime = library ? runtimePath(library) : null;
+const runtime = library ? runtimePath(library) : null;
+
+// Ctrl-C reaches Jest too; the build is restored once it has exited
+let interrupted = null;
+for (const signal of ['SIGINT', 'SIGTERM']) {
+	process.on(signal, () => {
+		interrupted = signal;
+	});
+}
+
+let status;
+try {
+	// One CPU backend instead of every CPU variant: inference runs on the GPU, and GCC crashes compiling some variants
+	// with UBSan
+	status = run(process.execPath, [
+		buildScript,
+		`--sanitize=${sanitizer}`,
+		'-DGGML_CPU_ALL_VARIANTS=OFF',
+	]);
+	if (status === 0 && !interrupted) {
 		// GCC's runtimes symbolize with libbacktrace, which only sees the libraries loaded before its first use (Node's
 		// own startup triggers that), so Jest's process loads the staged libraries up front. Its child processes get
 		// the runtime alone: preloaded libraries would stand in for the ones a test loads from elsewhere.
@@ -127,23 +144,21 @@ if (status === 0) {
 		status = run(
 			process.execPath,
 			[
+				'--expose-gc',
 				...childPreload,
-				path.resolve('node_modules/jest/bin/jest.js'),
+				path.join(root, 'node_modules', 'jest', 'bin', 'jest.js'),
 				'--runInBand',
 				...args,
 			],
-			{
-				...env,
-				...preloadEnv,
-			}
+			{ ...env, ...preloadEnv }
 		);
-	} finally {
-		console.log('test-sanitized: restoring the release build');
-		const restored = run(process.execPath, [
-			buildScript,
-			...(hadServer ? ['--server'] : []),
-		]);
-		if (restored !== 0) status = restored;
 	}
+} finally {
+	console.log('test-sanitized: restoring the release build');
+	const restored = run(process.execPath, [
+		buildScript,
+		...(hadServer ? ['--server'] : []),
+	]);
+	if (restored !== 0) status = restored;
 }
-process.exit(status);
+process.exit(interrupted ? 130 : status);
