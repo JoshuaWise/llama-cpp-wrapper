@@ -9,18 +9,19 @@ const prebuildDir = path.resolve('prebuilds', platform);
 const gpuBackend = process.platform === 'darwin' ? 'MTL' : 'Vulkan';
 
 // Loads the addon at `file` in a fresh Node process and reports what it saw, so each run starts with no backends loaded.
-function probe(file: string) {
+function probe(file: string, env: NodeJS.ProcessEnv = process.env) {
 	const script = `
-		const fs = require('node:fs');
 		const m = { exports: {} };
 		process.dlopen(m, ${JSON.stringify(file)});
 		const backends = m.exports.ping();
-		const maps = process.platform === 'linux' ? fs.readFileSync('/proc/self/maps', 'utf8') : '';
-		const libs = [...new Set(maps.split('\\n').map((l) => l.split(/\\s+/)[5]).filter((p) => p && /libggml|libllama|libmtmd/.test(p)))];
+		const libs = process.report.getReport().sharedObjects.filter((p) => /libggml|libllama|libmtmd/.test(p));
 		console.log(JSON.stringify({ build: m.exports.llamaCppBuild, backends, libs }));
 	`;
-	const result = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8' });
-	if (result.status !== 0) throw new Error(`probe failed: ${result.stderr}`);
+	const result = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', env });
+	if (result.status !== 0)
+		throw new Error(
+			`probe failed (${result.signal ?? result.status}): ${result.stderr}`
+		);
 	const lines = result.stdout.trim().split('\n');
 	const report: { build: string; backends: string[]; libs: string[] } = JSON.parse(
 		lines[lines.length - 1]
@@ -30,8 +31,8 @@ function probe(file: string) {
 
 describe('native addon', () => {
 	it('exports the llama.cpp build it was compiled from', () => {
-		expect(llamaCppBuild).toMatch(/^b\d+ \([0-9a-f]{7,}\)$/);
-		expect(llamaCppBuild).not.toMatch(/^b1 /);
+		const { llamaCppTag } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+		expect(llamaCppBuild).toMatch(new RegExp(`^${llamaCppTag} \\([0-9a-f]{7}\\)$`));
 	});
 
 	it('loads the CPU and GPU backends from its own directory', () => {
@@ -46,13 +47,62 @@ describe('native addon', () => {
 			fs.cpSync(prebuildDir, copy, { recursive: true });
 			const report = probe(path.join(copy, 'llama-cpp-wrapper.node'));
 			expect(report.backends).toEqual(expect.arrayContaining(['CPU', gpuBackend]));
-			if (process.platform === 'linux') {
-				expect(report.libs.length).toBeGreaterThan(0);
-				for (const lib of report.libs)
-					expect(lib.startsWith(copy + path.sep)).toBe(true);
-			}
+			expect(report.libs.length).toBeGreaterThan(0);
+			for (const lib of report.libs)
+				expect(fs.realpathSync(path.dirname(lib))).toBe(fs.realpathSync(copy));
 		} finally {
 			fs.rmSync(copy, { recursive: true, force: true });
+		}
+	});
+
+	it('ignores other llama.cpp libraries on LD_LIBRARY_PATH', () => {
+		// a directory of mismatched libraries under the names the addon loads; picking one up would kill the process
+		const decoys = fs.mkdtempSync(
+			path.join(os.tmpdir(), 'llama-cpp-wrapper-decoys-')
+		);
+		try {
+			const base = fs
+				.readdirSync(prebuildDir)
+				.find((n) => n.startsWith('libggml-base.'));
+			if (!base) throw new Error('no libggml-base in the prebuild');
+			for (const name of fs.readdirSync(prebuildDir)) {
+				if (/^lib(ggml|llama|mtmd)/.test(name) && name !== base) {
+					fs.copyFileSync(
+						path.join(prebuildDir, base),
+						path.join(decoys, name)
+					);
+				}
+			}
+			const report = probe(path.join(prebuildDir, 'llama-cpp-wrapper.node'), {
+				...process.env,
+				LD_LIBRARY_PATH: decoys,
+				DYLD_LIBRARY_PATH: decoys,
+			});
+			for (const lib of report.libs)
+				expect(fs.realpathSync(path.dirname(lib))).toBe(
+					fs.realpathSync(prebuildDir)
+				);
+		} finally {
+			fs.rmSync(decoys, { recursive: true, force: true });
+		}
+	});
+
+	it('stages each library under the name it is loaded by', () => {
+		for (const name of fs
+			.readdirSync(prebuildDir)
+			.filter((n) => n.startsWith('lib'))) {
+			const file = path.join(prebuildDir, name);
+			const soname =
+				process.platform === 'darwin'
+					? spawnSync('otool', ['-D', file], { encoding: 'utf8' })
+							.stdout.trim()
+							.split('\n')[1]
+					: /Library soname: \[([^\]]+)\]/.exec(
+							spawnSync('readelf', ['-d', file], { encoding: 'utf8' })
+								.stdout
+						)?.[1];
+			// backend modules have no SONAME and are found by file name
+			if (soname) expect(path.basename(soname)).toBe(name);
 		}
 	});
 

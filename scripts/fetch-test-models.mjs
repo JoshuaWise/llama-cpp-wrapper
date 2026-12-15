@@ -70,9 +70,9 @@ async function fetchModel(dir, model) {
 }
 
 // Downloads the test models into $LLAMA_CPP_WRAPPER_TEST_MODELS (default: test/models), skipping verified files.
-const dir = path.resolve(
-	process.env.LLAMA_CPP_WRAPPER_TEST_MODELS || path.join('test', 'models')
-);
+const dir = process.env.LLAMA_CPP_WRAPPER_TEST_MODELS
+	? path.resolve(process.env.LLAMA_CPP_WRAPPER_TEST_MODELS)
+	: path.join(import.meta.dirname, '..', 'test', 'models');
 fs.mkdirSync(dir, { recursive: true });
 for (const model of MODELS) await fetchModel(dir, model);
 console.log(`test models ready in ${dir}`);

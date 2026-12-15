@@ -154,7 +154,9 @@ llama-cpp-wrapper/
 
 - Once per process, ref-counted across Node environments: `llama_backend_init()`, `llama_numa_init()` (default strategy), and backend loading. Never freed while any engine is alive; `llama_backend_free()` runs from the env cleanup hook after all engines have closed.
 - Built with `GGML_BACKEND_DL=ON`, so compute backends are shared libraries loaded at runtime. The addon finds its own directory with `dladdr()` on one of its own symbols and calls `ggml_backend_load_all_from_path(dir)`. No path is passed from JS and no environment variable is read, so the addon works wherever its directory is extracted.
-- `libllama`, `libggml-base`, `libmtmd` are shared libraries next to the `.node` file, found via an rpath of `$ORIGIN` (Linux) / `@loader_path` (macOS). Everything the addon needs is in one flat directory.
+- `libllama`, `libggml-base`, `libmtmd` are shared libraries next to the `.node` file, found via an rpath of `$ORIGIN` (Linux) / `@loader_path` (macOS). Everything the addon needs is in one flat directory. On Linux the rpath is emitted as `DT_RPATH` (`--disable-new-dtags`), which takes precedence over `LD_LIBRARY_PATH`, so another llama.cpp installation on the library path is never picked up.
+- llama.cpp's own `GGML_BACKEND_PATH` variable (an out-of-tree backend library to load in addition) is still honored by ggml's backend loading; the GPU-only checks apply to whatever devices it adds.
+- Two copies of this package in one process (from different directories) don't work: the dynamic loader reuses already-loaded libraries with the same SONAME, so the second addon would run against the first copy's libraries.
 - Logging: llama.cpp's own logging (stderr by default; `--log-file`, `--log-verbosity`, `--log-disable`, `--log-colors` etc. apply through the engine's arguments). There's no JS log callback in the first version.
 
 ### Arguments (`args.cpp`)

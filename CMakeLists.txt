@@ -17,8 +17,17 @@ else()
     set(CMAKE_INSTALL_RPATH "$ORIGIN")
 endif()
 
-# llama.cpp: build only the libraries the addon needs (the server engine, mtmd, and their dependencies).
+# Linux: DT_RPATH instead of DT_RUNPATH, so that $ORIGIN takes precedence over LD_LIBRARY_PATH and the addon never
+# picks up another llama.cpp installation's libraries.
+if (NOT APPLE)
+    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--disable-new-dtags")
+    set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -Wl,--disable-new-dtags")
+endif()
+
+# llama.cpp: build only the libraries the addon needs (the server engine, mtmd, and their dependencies), as shared
+# libraries with dynamically loaded backends, and never with download support. These are required by the packaging.
 set(BUILD_SHARED_LIBS        ON  CACHE BOOL "" FORCE)
+set(GGML_BACKEND_DL          ON  CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_COMMON       ON  CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS        ON  CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER       ON  CACHE BOOL "" FORCE)
@@ -30,17 +39,18 @@ set(LLAMA_USE_PREBUILT_UI    OFF CACHE BOOL "" FORCE)
 set(LLAMA_CONNECT            OFF CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL            OFF CACHE BOOL "" FORCE)
 set(LLAMA_TOOLS_INSTALL      OFF CACHE BOOL "" FORCE)
-set(GGML_BACKEND_DL          ON  CACHE BOOL "" FORCE)
-set(GGML_NATIVE              OFF CACHE BOOL "" FORCE)
-set(GGML_CPU_ALL_VARIANTS    ON  CACHE BOOL "" FORCE)
-set(GGML_OPENMP              OFF CACHE BOOL "" FORCE)
-set(MTMD_VIDEO               ON  CACHE BOOL "" FORCE)
+
+# Defaults for the published builds, which `npm run build:native -- -DOPTION=value` can override.
+set(GGML_NATIVE              OFF CACHE BOOL "")
+set(GGML_CPU_ALL_VARIANTS    ON  CACHE BOOL "")
+set(GGML_OPENMP              OFF CACHE BOOL "")
+set(MTMD_VIDEO               ON  CACHE BOOL "")
 if (APPLE)
-    set(GGML_METAL                ON CACHE BOOL "" FORCE)
-    set(GGML_METAL_EMBED_LIBRARY  ON CACHE BOOL "" FORCE)
-    set(GGML_BLAS                 OFF CACHE BOOL "" FORCE)
+    set(GGML_METAL                ON  CACHE BOOL "")
+    set(GGML_METAL_EMBED_LIBRARY  ON  CACHE BOOL "")
+    set(GGML_BLAS                 OFF CACHE BOOL "")
 else()
-    set(GGML_VULKAN               ON CACHE BOOL "" FORCE)
+    set(GGML_VULKAN               ON  CACHE BOOL "")
 endif()
 
 add_subdirectory(deps/llama.cpp EXCLUDE_FROM_ALL)
@@ -54,7 +64,6 @@ set_target_properties(llama-cpp-wrapper PROPERTIES
     VISIBILITY_INLINES_HIDDEN ON)
 target_include_directories(llama-cpp-wrapper PRIVATE
     ${CMAKE_JS_INC}
-    ${CMAKE_SOURCE_DIR}/node_modules/node-addon-api
     ${CMAKE_SOURCE_DIR}/deps/llama.cpp/tools/server
     ${CMAKE_SOURCE_DIR}/deps/llama.cpp/tools/mtmd
     ${CMAKE_SOURCE_DIR}/deps/llama.cpp)

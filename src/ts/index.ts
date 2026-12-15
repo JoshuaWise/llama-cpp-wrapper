@@ -22,4 +22,5 @@ function loadNative(): NativeBinding {
 	}
 }
 
+// The API, backed by the host platform's prebuilt addon.
 export const { llamaCppBuild } = makeApi(loadNative());

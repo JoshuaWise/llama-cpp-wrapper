@@ -30,11 +30,11 @@ jobs:
         run: |
           sudo apt-get update
           # Vulkan headers and shader compiler for the build; Mesa's software Vulkan device (lavapipe) for the tests
-          sudo apt-get install -y cmake ninja-build libvulkan-dev glslc mesa-vulkan-drivers
+          sudo apt-get install -y cmake ninja-build libvulkan-dev glslc mesa-vulkan-drivers clang-format
 
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
-        run: brew install ninja
+        run: brew install ninja clang-format
 
       - run: npm ci
 
@@ -47,7 +47,9 @@ jobs:
         run: npm test -- --runInBand
 
       - name: Check formatting
-        run: npx prettier --check "src/ts/**" "test/**" "scripts/**"
+        run: |
+          npx prettier --check "src/ts/**" "test/**" "scripts/**"
+          clang-format --dry-run --Werror src/native/*.cpp src/native/*.h
 
       - uses: actions/upload-artifact@v4
         with:
