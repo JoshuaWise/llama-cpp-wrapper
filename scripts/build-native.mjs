@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import cmakeJs from 'cmake-js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,7 +13,7 @@ const stageDir = path.join(root, 'prebuilds', platform);
 
 const USAGE =
 	'usage: build-native.mjs [--cuda] [--debug] [--sanitize=address|thread|undefined] [--server] [--unpinned]\n'
-	+ '                        [--dry-run] [-- -DOPTION=value ...]';
+	+ '                        [--dry-run] [-DOPTION=value ...]';
 const SANITIZERS = ['address', 'thread', 'undefined'];
 
 // CMake options this script or CMakeLists.txt controls; passing them through would be silently overridden.
@@ -85,8 +86,9 @@ function fail(message) {
 }
 
 function parseArgs(argv) {
-	const separator = argv.indexOf('--');
-	const flags = argv.slice(0, separator === -1 ? undefined : separator);
+	// -D options may follow a `--` or not (`npm run build:native -- -DX=1` passes them without one)
+	const rest = argv.filter((a) => a !== '--');
+	const flags = rest.filter((a) => !a.startsWith('-D'));
 	if (flags.filter((f) => f.startsWith('--sanitize=')).length > 1)
 		fail('only one --sanitize option can be given');
 	const unknown = flags.filter(
@@ -97,7 +99,7 @@ function parseArgs(argv) {
 	);
 	if (unknown.length) fail(`unknown option(s): ${unknown.join(' ')}\n${USAGE}`);
 	const defines = {};
-	for (const arg of separator === -1 ? [] : argv.slice(separator + 1)) {
+	for (const arg of rest.filter((a) => a.startsWith('-D'))) {
 		const match = /^-D([A-Za-z_][A-Za-z0-9_]*)(?::[A-Z]+)?=(.+)$/.exec(arg);
 		if (!match)
 			fail(
@@ -245,21 +247,18 @@ function cmakeJsArgs(command, buildDir, options, defines) {
 
 // cmake-js also adds CMake definitions from npm configuration (npm_cmake_* variables, cmake_* keys in .npmrc files),
 // after this script's own. Fails if any of them would override a definition this script sets.
-function checkNoOverrides(buildDir, options, defines) {
-	const printed = execFileSync(
-		process.execPath,
-		cmakeJsArgs('print-configure', buildDir, options, defines),
-		{
-			cwd: root,
-			encoding: 'utf8',
-		}
-	);
+async function checkNoOverrides(buildDir, options, defines) {
+	const buildSystem = new cmakeJs.BuildSystem({
+		directory: root,
+		out: buildDir,
+		debug: options.debug,
+		cMakeOptions: defines,
+		silent: true,
+	});
 	const values = new Map();
-	// cmake-js prints the command as a JS array: values are single-quoted, or double-quoted if they contain a quote
-	for (const [, , key, value] of printed.matchAll(
-		/(['"])-D([A-Za-z_][A-Za-z0-9_]*)(?::[A-Z]+)?=(.*?)\1(?=,|\s*\])/g
-	)) {
-		values.set(key, [...(values.get(key) ?? []), value]);
+	for (const arg of await buildSystem.getConfigureCommand()) {
+		const match = /^-D([A-Za-z_][A-Za-z0-9_]*)(?::[A-Z]+)?=(.*)$/s.exec(arg);
+		if (match) values.set(match[1], [...(values.get(match[1]) ?? []), match[2]]);
 	}
 	for (const [key, found] of values) {
 		const overridden =
@@ -269,7 +268,7 @@ function checkNoOverrides(buildDir, options, defines) {
 		if (overridden) {
 			fail(
 				`npm configuration (an npm_cmake_* variable or a cmake_* key in an .npmrc) sets ${key}=${found[found.length - 1]}; `
-					+ 'remove it, or pass the option as -D after --'
+					+ 'remove it, or pass the option as -D on the command line'
 			);
 		}
 	}
@@ -407,7 +406,7 @@ const buildDir = path.join(root, 'build', [platform, ...variant].join('-'));
 // the build's options
 const build = llamaBuild(options.unpinned);
 const defines = cmakeDefines(options, build);
-checkNoOverrides(buildDir, options, defines);
+await checkNoOverrides(buildDir, options, defines);
 if (options.dryRun) {
 	console.log(
 		`would build ${path.relative(root, buildDir)} with ${JSON.stringify(defines)}`

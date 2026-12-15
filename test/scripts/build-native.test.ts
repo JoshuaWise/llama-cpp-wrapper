@@ -38,12 +38,30 @@ describe('build-native.mjs', () => {
 	});
 
 	it('rejects malformed or empty pass-through definitions', () => {
-		for (const arg of ['-DGGML_NATIVE=', 'GGML_NATIVE=ON', '-D GGML_NATIVE=ON']) {
-			const result = rejected(['--', arg]);
+		for (const arg of ['-DGGML_NATIVE=', '-D', '-D GGML_NATIVE=ON']) {
+			const result = rejected([arg]);
 			expect(result.status).not.toBe(0);
 			expect(result.stderr).toContain(
 				'extra CMake arguments must be -DOPTION=value'
 			);
+		}
+		expect(rejected(['GGML_NATIVE=ON']).stderr).toContain('usage:');
+	});
+
+	it('takes pass-through definitions with or without a separator, values verbatim', () => {
+		for (const args of [
+			['-DCMAKE_C_FLAGS=-DX=a\\b'],
+			['--', '-DCMAKE_C_FLAGS=-DX=a\\b'],
+		]) {
+			const result = spawnSync(
+				process.execPath,
+				['scripts/build-native.mjs', '--dry-run', ...args],
+				{
+					encoding: 'utf8',
+				}
+			);
+			expect(result.status).toBe(0);
+			expect(result.stdout).toContain('"CMAKE_C_FLAGS":"-DX=a\\\\b"');
 		}
 	});
 
@@ -82,10 +100,24 @@ describe('build-native.mjs', () => {
 	});
 
 	it('built in Node-API mode, without downloading Node headers', () => {
-		const cache = fs.readFileSync(
-			path.join('build', `${process.platform}-${process.arch}`, 'CMakeCache.txt'),
-			'utf8'
-		);
+		// the build directory the staged prebuild came from: the one with the newest addon
+		const platform = `${process.platform}-${process.arch}`;
+		const builds = fs
+			.readdirSync('build')
+			.filter(
+				(d) =>
+					d.startsWith(platform)
+					&& fs.existsSync(
+						path.join('build', d, 'bin', 'llama-cpp-wrapper.node')
+					)
+			)
+			.map((d) => path.join('build', d));
+		if (!builds.length)
+			throw new Error(`no build of ${platform}; run npm run build:native first`);
+		const newest = (d: string) =>
+			fs.statSync(path.join(d, 'bin', 'llama-cpp-wrapper.node')).mtimeMs;
+		const latest = builds.sort((a, b) => newest(b) - newest(a))[0];
+		const cache = fs.readFileSync(path.join(latest, 'CMakeCache.txt'), 'utf8');
 		const include = /^CMAKE_JS_INC:[A-Z]+=(.*)$/m.exec(cache)?.[1] ?? '';
 		expect(include).toContain('node-api-headers');
 		expect(include).not.toContain('.cmake-js');

@@ -5,9 +5,21 @@ const root = path.resolve(import.meta.dirname, '..');
 const llama = path.join(root, 'deps', 'llama.cpp');
 
 // The third-party code compiled into the prebuilt binaries, with where its license text lives in the submodule.
-// `between` extracts the license from a source file: the text from the first marker up to and including the second.
+// `between` extracts the license from a source file: the text from the first marker up to and including the second,
+// with `strip` removed from each line. `notice` is a copyright line for code whose source only says "MIT licensed": it's
+// followed by the MIT permission text (from llama.cpp's own LICENSE).
 const COMPONENTS = [
 	{ name: 'llama.cpp and ggml', file: 'LICENSE' },
+	{
+		name: 'llamafile sgemm (ggml CPU backend)',
+		file: 'ggml/src/ggml-cpu/llamafile/sgemm.cpp',
+		between: ['Copyright 2024 Mozilla Foundation', 'SOFTWARE.'],
+		strip: /^\/\/ ?/,
+	},
+	{
+		name: 'YaRN RoPE scaling (ggml CPU and Metal backends)',
+		notice: 'Copyright (c) 2023 Jeffrey Quesnelle and Bowen Peng',
+	},
 	{ name: 'nlohmann/json', file: 'licenses/LICENSE-jsonhpp' },
 	{ name: 'shaderc (Vulkan backend)', file: 'licenses/LICENSE-shaderc' },
 	{ name: 'cpp-httplib', file: 'vendor/cpp-httplib/LICENSE' },
@@ -31,7 +43,11 @@ const COMPONENTS = [
 	},
 ];
 
-function licenseText({ file, between, last }) {
+function licenseText({ file, between, last, strip, notice }) {
+	if (notice) {
+		const mit = fs.readFileSync(path.join(llama, 'LICENSE'), 'utf8');
+		return `${notice}\n\n${mit.slice(mit.indexOf('Permission is hereby granted')).trim()}`;
+	}
 	const text = fs.readFileSync(path.join(llama, file), 'utf8');
 	if (!between) return text.trim();
 	const start = last ? text.lastIndexOf(between[0]) : text.indexOf(between[0]);
@@ -40,7 +56,7 @@ function licenseText({ file, between, last }) {
 	return text
 		.slice(start, end + between[1].length)
 		.split('\n')
-		.map((line) => line.replace(/^\s{0,3}/, ''))
+		.map((line) => line.replace(strip ?? /^\s{0,3}/, ''))
 		.join('\n')
 		.trim();
 }

@@ -44,7 +44,8 @@ set(LLAMA_CONNECT            OFF CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL            OFF CACHE BOOL "" FORCE)
 set(LLAMA_TOOLS_INSTALL      OFF CACHE BOOL "" FORCE)
 
-# Defaults for the published builds, which `npm run build:native -- -DOPTION=value` can override.
+# Defaults for the published builds (build-native.mjs also passes them explicitly); `npm run build:native -- -DOPTION=value`
+# overrides them.
 set(GGML_NATIVE              OFF CACHE BOOL "")
 # every CPU variant, picked at runtime; ggml supports that on Linux and Apple only
 if (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
