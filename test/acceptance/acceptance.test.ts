@@ -18,6 +18,10 @@ interface AcceptanceModels {
 	readonly chat?: { readonly [name: string]: string };
 	// a hybrid (recurrent + attention) chat model, for checkpoint-based prefix reuse
 	readonly hybrid?: string;
+	// a sliding-window-attention chat model (e.g. Gemma 3 or 4), for checkpoint-based prefix reuse
+	readonly swa?: string;
+	// a reasoning model with named effort levels (e.g. gpt-oss)
+	readonly effort?: string;
 	readonly embedding?: string;
 	// a model with a projector that takes images and audio (and video, when ffmpeg is installed)
 	readonly multimodal?: { readonly model: string; readonly mmproj: string };
@@ -37,6 +41,14 @@ const config: AcceptanceModels = configFile
 const extraArgs = [...(config.args ?? [])];
 
 jest.setTimeout(3_600_000);
+
+if (!configFile) {
+	it('needs $LLAMA_CPP_WRAPPER_ACCEPTANCE', () => {
+		throw new Error(
+			'set $LLAMA_CPP_WRAPPER_ACCEPTANCE to a JSON file listing the models to test (see AcceptanceModels)'
+		);
+	});
+}
 
 const describeIf = (value: unknown, name: string) => {
 	if (!value) console.warn(`acceptance: no "${name}" model configured; skipping`);
@@ -137,39 +149,85 @@ for (const [name, model] of Object.entries(config.chat ?? {})) {
 	});
 }
 
-describeIf(config.hybrid, 'hybrid')('hybrid model prefix reuse', () => {
-	it("doesn't re-evaluate the history on follow-up turns", async () => {
+// Follow-up turns restore a context checkpoint instead of re-evaluating the history, which hybrid and sliding-window
+// models can't otherwise reuse.
+const prefixReuseModels: ReadonlyArray<readonly [string, string | undefined]> = [
+	['hybrid', config.hybrid],
+	['swa', config.swa],
+];
+for (const [kind, model] of prefixReuseModels) {
+	describeIf(model, kind)(`${kind} model prefix reuse`, () => {
+		it("doesn't re-evaluate the history on follow-up turns", async () => {
+			const engine = await loadEngine({
+				model,
+				contextSize: 8192,
+				parallel: 1,
+				args: extraArgs,
+			});
+			try {
+				const messages: ChatMessage[] = [
+					{ role: 'system', content: 'You are concise.' },
+				];
+				const turn = async (content: string) => {
+					messages.push({ role: 'user', content });
+					const request: ChatRequest = {
+						messages,
+						max_tokens: 64,
+						temperature: 0,
+						id_slot: 0,
+						chat_template_kwargs: { enable_thinking: false },
+					};
+					const result = await engine.chat(request);
+					messages.push({
+						role: 'assistant',
+						content: text(result.parts, 'content'),
+					});
+					return result;
+				};
+				await turn('Name a planet.');
+				await turn('Name another one.');
+				const third = await turn('And one more.');
+				expect(third.timings?.prompt_n).toBeLessThan(
+					(third.usage?.prompt_tokens ?? 0) / 2
+				);
+			} finally {
+				await engine.close();
+			}
+		});
+	});
+}
+
+describeIf(config.effort, 'effort')('named reasoning effort levels', () => {
+	it('reasons less at low effort than at high effort', async () => {
 		const engine = await loadEngine({
-			model: config.hybrid,
-			contextSize: 8192,
+			model: config.effort,
+			contextSize: 16384,
 			parallel: 1,
 			args: extraArgs,
 		});
 		try {
-			const messages: ChatMessage[] = [
-				{ role: 'system', content: 'You are concise.' },
-			];
-			const turn = async (content: string) => {
-				messages.push({ role: 'user', content });
-				const request: ChatRequest = {
-					messages,
-					max_tokens: 64,
-					temperature: 0,
-					id_slot: 0,
-				};
-				const result = await engine.chat(request);
-				messages.push({
-					role: 'assistant',
-					content: text(result.parts, 'content'),
-				});
-				return result;
-			};
-			await turn('Name a planet.');
-			await turn('Name another one.');
-			const third = await turn('And one more.');
-			expect(third.timings?.prompt_n).toBeLessThan(
-				(third.usage?.prompt_tokens ?? 0) / 2
-			);
+			const reasoning = async (effort: 'low' | 'high') =>
+				text(
+					(
+						await engine.chat({
+							messages: [
+								{
+									role: 'user',
+									content:
+										'How many positive divisors does 7560 have? Answer with the number.',
+								},
+							],
+							max_tokens: 8192,
+							temperature: 0,
+							reasoning_effort: effort,
+						})
+					).parts,
+					'reasoning'
+				).length;
+			const [low, high] = [await reasoning('low'), await reasoning('high')];
+			console.log(`reasoning: ${low} characters at low effort, ${high} at high`);
+			expect(low).toBeGreaterThan(0);
+			expect(low).toBeLessThan(high);
 		} finally {
 			await engine.close();
 		}
@@ -257,8 +315,7 @@ describeIf(config.multimodal, 'multimodal')('multimodal model', () => {
 	});
 
 	it('takes audio input', async () => {
-		if (!engine.meta.modalities.audio)
-			return console.warn('acceptance: the multimodal model has no audio input');
+		expect(engine.meta.modalities.audio).toBe(true);
 		const result = await ask([
 			{
 				type: 'input_audio',
@@ -285,7 +342,8 @@ describeIf(config.multimodal, 'multimodal')('multimodal model', () => {
 			},
 			{ type: 'text', text: 'What color is this video? Answer with one word.' },
 		]);
-		if (hasFfmpeg && engine.meta.modalities.video) {
+		if (hasFfmpeg) {
+			expect(engine.meta.modalities.video).toBe(true);
 			expect(text((await request).parts, 'content')).toMatch(/red/i);
 		} else {
 			await expect(request).rejects.toThrow();
@@ -339,16 +397,20 @@ describeIf(config.mtp, 'mtp')('MTP speculative decoding', () => {
 
 		it(`${name} closes cleanly while drafting`, async () => {
 			const engine = await load(true);
-			let chunks = 0;
-			let closing: Promise<void> | undefined;
-			const pending = engine.chat(request, {
-				onChunk: () => {
-					if (++chunks === 8) closing = engine.close();
-				},
-			});
-			await expect(pending).rejects.toMatchObject({ type: 'unavailable_error' });
-			expect(chunks).toBeGreaterThanOrEqual(8);
-			await closing;
+			try {
+				let chunks = 0;
+				const pending = engine.chat(request, {
+					onChunk: () => {
+						if (++chunks === 8) void engine.close();
+					},
+				});
+				await expect(pending).rejects.toMatchObject({
+					type: 'unavailable_error',
+				});
+				expect(chunks).toBeGreaterThanOrEqual(8);
+			} finally {
+				await engine.close();
+			}
 		});
 	}
 });
