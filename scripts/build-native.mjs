@@ -35,6 +35,9 @@ const RESERVED_OPTIONS = new Set([
 	// cmake-js sets these itself, after any pass-through definition
 	'CMAKE_CXX_FLAGS',
 	'CMAKE_SHARED_LINKER_FLAGS',
+	'CMAKE_CXX_STANDARD',
+	'CMAKE_CXX_STANDARD_REQUIRED',
+	'CMAKE_POSITION_INDEPENDENT_CODE',
 	'BUILD_SHARED_LIBS',
 	'GGML_BACKEND_DL',
 	'LLAMA_BUILD_COMMON',
@@ -79,6 +82,8 @@ const CMAKE_JS_DEFINES = new Set([
 	'NODE_RUNTIME',
 	'NODE_RUNTIMEVERSION',
 ]);
+
+for (const key of CMAKE_JS_DEFINES) RESERVED_OPTIONS.add(key);
 
 function fail(message) {
 	console.error(message);
@@ -386,6 +391,8 @@ function stage(buildDir) {
 }
 
 // Builds the addon for the host platform and stages it into prebuilds/<platform>-<arch>/ (developers and CI only).
+// cmake-js reads npm configuration (.npmrc) relative to the working directory: make it the same for every run.
+process.chdir(root);
 const options = parseArgs(process.argv.slice(2));
 // every configuration gets its own build directory, because CMake keeps cached option values across configures
 const definesKey = Object.keys(options.defines).length
