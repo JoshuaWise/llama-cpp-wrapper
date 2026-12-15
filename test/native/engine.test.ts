@@ -644,9 +644,11 @@ describe('process integration', () => {
 				setTimeout(() => process.exit(0), 5);
 			`;
 			const child = inChild(script, { before: `process.on('exit', ${listener});` });
-			expect({ listener, signal: child.signal }).toEqual({
+			// a sanitizer report would exit with another status
+			expect({ listener, signal: child.signal, status: child.status }).toEqual({
 				listener,
 				signal: null,
+				status: 0,
 			});
 		}
 	});

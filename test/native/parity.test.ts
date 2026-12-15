@@ -39,7 +39,8 @@ async function startServer(
 	child.stderr?.on('data', (d) => (stderr += d));
 	const url = `http://127.0.0.1:${port}`;
 	for (let i = 0; i < 600; i++) {
-		if (child.exitCode !== null) throw new Error(`llama-server exited: ${stderr}`);
+		if (child.exitCode !== null || child.signalCode !== null)
+			throw new Error(`llama-server exited: ${stderr}`);
 		const ok = await fetch(`${url}/health`).then(
 			(r) => r.ok,
 			() => false
@@ -150,6 +151,9 @@ describe('parity with llama-server', () => {
 				'/v1/chat/completions',
 				{ ...request, stream: false }
 			);
+			// a request with tools compares tool calls, so it must make one
+			if (request.tools)
+				expect(expected.choices[0].finish_reason).toBe('tool_calls');
 			const actual = await engine.chat(request);
 			const message = expected.choices[0].message;
 			expect(
