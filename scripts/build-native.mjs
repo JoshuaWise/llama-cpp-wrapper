@@ -161,6 +161,7 @@ function applyPatches() {
 	// prefixes[k] is the tree with the first k patches applied
 	const prefixes = [];
 	let current;
+	let broken = null;
 	try {
 		scratch('read-tree', 'HEAD');
 		prefixes.push(scratch('write-tree'));
@@ -169,16 +170,25 @@ function applyPatches() {
 				scratch('apply', '--cached', file);
 			} catch (err) {
 				if (err?.status === undefined) throw err;
-				fail(`patch ${name} doesn't apply to the pinned llama.cpp; update it`);
+				broken = name;
+				break;
 			}
 			prefixes.push(scratch('write-tree'));
 		}
-		scratch('read-tree', 'HEAD');
-		scratch('add', '-A');
-		current = scratch('write-tree');
+		if (!broken) {
+			// starting from the submodule's own index reuses its file stats, so only changed files are hashed
+			fs.copyFileSync(
+				git('rev-parse', '--path-format=absolute', '--git-path', 'index'),
+				env.GIT_INDEX_FILE
+			);
+			scratch('add', '-A');
+			current = scratch('write-tree');
+		}
 	} finally {
 		fs.rmSync(indexDir, { recursive: true, force: true });
 	}
+	if (broken)
+		fail(`patch ${broken} doesn't apply to deps/llama.cpp's commit; update it`);
 	const applied = prefixes.lastIndexOf(current);
 	if (applied < 0) {
 		fail(
