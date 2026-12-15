@@ -402,6 +402,13 @@ describe('engine close', () => {
 		await closing;
 	});
 
+	it('ignores cancelLoad() before load()', async () => {
+		const engine = new (native().Engine)();
+		engine.cancelLoad();
+		await expect(engine.load(storiesArgs)).resolves.toBeDefined();
+		await engine.close();
+	});
+
 	it('reports a request cancelled just before close() as cancelled', async () => {
 		const engine = new (native().Engine)();
 		await engine.load(storiesArgs);
@@ -721,6 +728,30 @@ describe('process integration', () => {
 				);
 			}
 		}
+	});
+
+	it('survives a worker that exits while it is being terminated', () => {
+		const worker = `
+			const m = { exports: {} };
+			process.dlopen(m, ${JSON.stringify(addonPath)});
+			require('node:worker_threads').parentPort.postMessage('ready');
+			setTimeout(() => process.exit(0), 1);
+		`;
+		const script = `
+			const { Worker } = require('node:worker_threads');
+			for (let i = 0; i < 60; i++) {
+				const w = new Worker(${JSON.stringify(worker)}, { eval: true });
+				await new Promise((resolve) => w.once('message', resolve));
+				await new Promise((resolve) => setTimeout(resolve, i % 4));
+				await w.terminate();
+			}
+			console.log(JSON.stringify({ ok: true }));
+		`;
+		const child = inChild(script);
+		expect({ signal: child.signal, status: child.status }).toEqual({
+			signal: null,
+			status: 0,
+		});
 	});
 
 	it('installs one set of exit hooks however often the addon is loaded', () => {

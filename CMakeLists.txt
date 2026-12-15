@@ -76,9 +76,11 @@ target_include_directories(llama-cpp-wrapper PRIVATE
     ${CMAKE_SOURCE_DIR}/deps/llama.cpp/tools/mtmd
     ${CMAKE_SOURCE_DIR}/deps/llama.cpp)
 # NODE_ADDON_API_CPP_EXCEPTIONS_ALL: a C++ exception that reaches a JS callback becomes a JS error instead of
-# terminating the process
+# terminating the process; NODE_API_SWALLOW_UNTHROWABLE_EXCEPTIONS: likewise when the error can't be thrown because the
+# environment is shutting down (e.g. a worker being terminated)
 target_compile_definitions(llama-cpp-wrapper PRIVATE
-    NAPI_VERSION=10 NAPI_CPP_EXCEPTIONS NODE_ADDON_API_CPP_EXCEPTIONS_ALL NODE_ADDON_API_DISABLE_DEPRECATED)
+    NAPI_VERSION=10 NAPI_CPP_EXCEPTIONS NODE_ADDON_API_CPP_EXCEPTIONS_ALL NODE_API_SWALLOW_UNTHROWABLE_EXCEPTIONS
+    NODE_ADDON_API_DISABLE_DEPRECATED)
 target_link_libraries(llama-cpp-wrapper PRIVATE server-context ${CMAKE_JS_LIB})
 if (APPLE)
     target_link_options(llama-cpp-wrapper PRIVATE -undefined dynamic_lookup)

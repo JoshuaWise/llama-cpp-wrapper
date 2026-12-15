@@ -546,7 +546,13 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
         return deferred.Promise();
     }
 
-    void cancel_load(const Napi::CallbackInfo &) { core->load_abort = true; }
+    // only a load in progress can be cancelled; a cancel before load() doesn't carry over to it
+    void cancel_load(const Napi::CallbackInfo &) {
+        std::lock_guard<std::mutex> lock(core->mutex);
+        if (core->state == engine_state::loading) {
+            core->load_abort = true;
+        }
+    }
 
     Napi::Value request(const Napi::CallbackInfo & info) {
         Napi::Env env = info.Env();
@@ -672,60 +678,59 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
     std::shared_ptr<engine_core> core;
 };
 
-// Runs every closer registered on this Node environment's exit hooks (see install_exit_hooks()).
-void run_closers(Napi::Env env) {
-    Napi::Object process = env.Global().Get("process").As<Napi::Object>();
-    Napi::Value hooks = process.Get(Napi::Symbol::For(env, "llama-cpp-wrapper.exit"));
-    if (!hooks.IsObject()) {
-        return;
+// The exit hooks of one Node environment, shared by its module instances (process.dlopen creates one each time).
+struct exit_hooks {
+    // each instance's engines; expired once the instance is gone
+    std::vector<std::weak_ptr<env_data>> instances;
+    // process.reallyExit as it was before it was wrapped
+    Napi::FunctionReference really_exit;
+
+    void close_all_instances() {
+        for (const auto & instance : instances) {
+            if (auto data = instance.lock()) {
+                close_all(data.get());
+            }
+        }
     }
-    Napi::Array closers = hooks.As<Napi::Object>().Get("closers").As<Napi::Array>();
-    for (uint32_t i = 0; i < closers.Length(); i++) {
-        closers.Get(i).As<Napi::Function>().Call({});
-    }
-}
+};
 
 /*
  * Makes sure this module instance's engines are closed before exit() runs the C++ exit handlers, among them the
  * destructors of llama.cpp's function-local statics (e.g. the Vulkan shader cache) that a running model still uses.
  * process.exit() and uncaught exceptions emit 'exit' first: one listener, prepended so that another listener that
  * throws or exits can't skip it. Every exit path ends in process.reallyExit, which is wrapped too. Both are installed
- * once per Node environment (process.dlopen creates a module instance each time) and run every instance's closer.
+ * once per Node environment, found through a symbol on `process`, and need no JavaScript to run: in a worker being
+ * terminated JavaScript can't, and the environment's cleanup hook closes the engines instead.
  */
 void install_exit_hooks(Napi::Env env, const std::shared_ptr<env_data> & data) {
     Napi::Object process = env.Global().Get("process").As<Napi::Object>();
     Napi::Symbol key = Napi::Symbol::For(env, "llama-cpp-wrapper.exit");
-    if (!process.Get(key).IsObject()) {
-        Napi::Object hooks = Napi::Object::New(env);
-        hooks.Set("closers", Napi::Array::New(env));
-        hooks.Set("reallyExit", process.Get("reallyExit"));
-        process.Set(key, hooks);
+    Napi::Value existing = process.Get(key);
+    exit_hooks * hooks;
+    if (existing.IsExternal()) {
+        hooks = existing.As<Napi::External<exit_hooks>>().Data();
+    } else {
+        hooks = new exit_hooks();
+        process.Set(key, Napi::External<exit_hooks>::New(env, hooks, [](Napi::Env, exit_hooks * h) { delete h; }));
         process.Get("prependListener")
             .As<Napi::Function>()
             .Call(process,
                   {Napi::String::New(env, "exit"),
-                   Napi::Function::New(env, [](const Napi::CallbackInfo & info) { run_closers(info.Env()); })});
-        if (hooks.Get("reallyExit").IsFunction()) {
-            process.Set("reallyExit", Napi::Function::New(env, [](const Napi::CallbackInfo & info) {
-                            run_closers(info.Env());
-                            Napi::Object process = info.Env().Global().Get("process").As<Napi::Object>();
-                            Napi::Object hooks =
-                                process.Get(Napi::Symbol::For(info.Env(), "llama-cpp-wrapper.exit")).As<Napi::Object>();
+                   Napi::Function::New(env, [hooks](const Napi::CallbackInfo &) { hooks->close_all_instances(); })});
+        Napi::Value really_exit = process.Get("reallyExit");
+        if (really_exit.IsFunction()) {
+            hooks->really_exit = Napi::Persistent(really_exit.As<Napi::Function>());
+            process.Set("reallyExit", Napi::Function::New(env, [hooks](const Napi::CallbackInfo & info) {
+                            hooks->close_all_instances();
                             std::vector<napi_value> args(info.Length());
                             for (size_t i = 0; i < info.Length(); i++) {
                                 args[i] = info[i];
                             }
-                            return hooks.Get("reallyExit").As<Napi::Function>().Call(info.This(), args);
+                            return hooks->really_exit.Call(info.This(), args);
                         }));
         }
     }
-    Napi::Array closers = process.Get(key).As<Napi::Object>().Get("closers").As<Napi::Array>();
-    closers.Set(closers.Length(),
-                Napi::Function::New(env, [weak = std::weak_ptr<env_data>(data)](const Napi::CallbackInfo &) {
-                    if (auto data = weak.lock()) {
-                        close_all(data.get());
-                    }
-                }));
+    hooks->instances.push_back(data);
 }
 
 } // namespace
