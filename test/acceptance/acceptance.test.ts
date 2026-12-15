@@ -76,6 +76,7 @@ const weatherTool: Tool = {
 	},
 };
 
+if (!config.chat) console.warn('acceptance: no "chat" models configured; skipping');
 for (const [name, model] of Object.entries(config.chat ?? {})) {
 	describe(`chat model ${name}`, () => {
 		let engine: Engine;
@@ -152,8 +153,8 @@ for (const [name, model] of Object.entries(config.chat ?? {})) {
 }
 
 // Follow-up turns restore a context checkpoint instead of re-evaluating the history, which hybrid and sliding-window
-// models can't otherwise reuse. The history (about 2,300 tokens) is longer than the sliding windows of current models (e.g. 512 or 1024), which a cache can reuse directly while
-// it still holds every position.
+// models can't otherwise reuse. The history (about 2,300 tokens) is longer than current models' sliding windows (e.g.
+// 512 or 1024): a cache can reuse a history directly while it still holds every position.
 const prefixReuseModels: ReadonlyArray<readonly [string, string | undefined]> = [
 	['hybrid', config.hybrid],
 	['swa', config.swa],
@@ -410,16 +411,23 @@ describeIf(config.mtp, 'mtp')('MTP speculative decoding', () => {
 		it(`${name} closes cleanly while drafting`, async () => {
 			const engine = await load(true);
 			try {
-				let chunks = 0;
-				const pending = engine.chat(request, {
-					onChunk: () => {
-						if (++chunks === 8) void engine.close();
-					},
-				});
+				// per-token timings report the drafts so far; it closes once some were made
+				let closed = false;
+				const pending = engine.chat(
+					{ ...request, timings_per_token: true },
+					{
+						onChunk: (chunk) => {
+							if (!closed && Number(chunk.timings?.draft_n ?? 0) > 0) {
+								closed = true;
+								void engine.close();
+							}
+						},
+					}
+				);
 				await expect(pending).rejects.toMatchObject({
 					type: 'unavailable_error',
 				});
-				expect(chunks).toBeGreaterThanOrEqual(8);
+				expect(closed).toBe(true);
 			} finally {
 				await engine.close();
 			}

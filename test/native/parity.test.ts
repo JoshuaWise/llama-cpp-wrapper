@@ -92,7 +92,15 @@ describe('parity with llama-server', () => {
 	});
 
 	afterAll(async () => {
-		server?.process.kill();
+		if (
+			server
+			&& server.process.exitCode === null
+			&& server.process.signalCode === null
+		) {
+			const exited = new Promise((resolve) => server.process.once('exit', resolve));
+			server.process.kill();
+			await exited;
+		}
 		await engine?.close();
 	});
 
