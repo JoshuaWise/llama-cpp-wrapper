@@ -52,7 +52,6 @@
         "test:ubsan": "tsc && node scripts/test-sanitized.mjs undefined",
         "clean": "rm -rf node_modules dist build"
     },
-    "dependencies": {},
     "devDependencies": {
         "@types/jest": "^30.0.0",
         "@types/node": "^25.3.5",
@@ -61,7 +60,8 @@
         "node-addon-api": "8.9.2",
         "prettier": "^3.8.1",
         "ts-jest": "^29.4.6",
-        "typescript": "^5.9.3"
+        "typescript": "^5.9.3",
+        "yaml": "^2.9.1"
     },
     "engines": {
         "node": ">=24"

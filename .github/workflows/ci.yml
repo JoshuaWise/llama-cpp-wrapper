@@ -61,7 +61,7 @@ jobs:
         run: |
           deps=$(ninja -C build/${{ matrix.platform }} -t deps)
           echo "$deps" | grep -q '/usr/local/include/vulkan/vulkan_core.h'
-          ! echo "$deps" | grep -q '/usr/include/vulkan/vulkan_core.h'
+          if echo "$deps" | grep -q '/usr/include/vulkan/vulkan_core.h'; then exit 1; fi
 
       - uses: actions/cache@v4
         with:
@@ -97,11 +97,13 @@ jobs:
     runs-on: ubuntu-24.04
     container: nvidia/cuda:12.8.1-devel-ubuntu24.04
     timeout-minutes: 240
+    env:
+      DEBIAN_FRONTEND: noninteractive
     steps:
       # before checkout, which needs git for submodules; the Vulkan backend builds its shader compiler with Python
       - run: |
           apt-get update
-          apt-get install -y git ca-certificates curl xz-utils python3 cmake ninja-build libvulkan-dev
+          apt-get install -y build-essential git ca-certificates curl xz-utils python3 cmake ninja-build libvulkan-dev
       - uses: actions/checkout@v4
         with:
           submodules: true
@@ -109,5 +111,6 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
-      - run: npm run build:native -- --cuda
+      # one GPU architecture keeps the build affordable; the from-source path is what's checked
+      - run: npm run build:native -- --cuda -DCMAKE_CUDA_ARCHITECTURES=89
       - run: test -f prebuilds/linux-x64/libggml-cuda.so

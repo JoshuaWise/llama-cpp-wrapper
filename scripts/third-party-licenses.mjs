@@ -4,7 +4,8 @@ import path from 'node:path';
 const root = path.resolve(import.meta.dirname, '..');
 const llama = path.join(root, 'deps', 'llama.cpp');
 
-// The third-party code compiled into the prebuilt binaries, with where its license text lives in the submodule.
+// The third-party code compiled into the prebuilt binaries, with where its license text lives in the submodule (or,
+// with `repoFile`, in this repository).
 // `between` extracts the license from a source file: the text from the first marker up to and including the second,
 // with `strip` removed from each line. `notice` is a copyright line for code whose source only says "MIT licensed": it's
 // followed by the MIT permission text (from llama.cpp's own LICENSE).
@@ -27,6 +28,10 @@ const COMPONENTS = [
 		name: 'Vulkan-Headers, vulkan.hpp (Vulkan backend)',
 		notice: 'Copyright 2015-2026 The Khronos Group Inc.\nLicensed under Apache-2.0 OR MIT; distributed here under MIT.',
 	},
+	{
+		name: 'node-addon-api (the addon)',
+		repoFile: 'node_modules/node-addon-api/LICENSE.md',
+	},
 	{ name: 'cpp-httplib', file: 'vendor/cpp-httplib/LICENSE' },
 	{ name: 'wuffs', file: 'vendor/wuffs/LICENSE' },
 	{ name: 'sha256', file: 'vendor/hash/sha256/LICENSE' },
@@ -48,12 +53,15 @@ const COMPONENTS = [
 	},
 ];
 
-function licenseText({ file, between, last, strip, notice }) {
+function licenseText({ file, repoFile, between, last, strip, notice }) {
 	if (notice) {
 		const mit = fs.readFileSync(path.join(llama, 'LICENSE'), 'utf8');
 		return `${notice}\n\n${mit.slice(mit.indexOf('Permission is hereby granted')).trim()}`;
 	}
-	const text = fs.readFileSync(path.join(llama, file), 'utf8');
+	const text = fs.readFileSync(
+		repoFile ? path.join(root, repoFile) : path.join(llama, file),
+		'utf8'
+	);
 	if (!between) return text.trim();
 	const start = last ? text.lastIndexOf(between[0]) : text.indexOf(between[0]);
 	const end = text.indexOf(between[1], start);
