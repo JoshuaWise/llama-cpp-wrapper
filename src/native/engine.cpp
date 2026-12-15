@@ -218,9 +218,17 @@ void engine_core::close() {
 // Engines of one Node environment (the main thread or a worker); main thread only.
 struct env_data {
     std::set<std::shared_ptr<engine_core>> engines;
-    // process.reallyExit as it was before this addon wrapped it
-    Napi::FunctionReference really_exit;
 };
+
+// The instance data of one module instance: owns its env_data, which exit hooks reach through weak references.
+struct env_holder {
+    std::shared_ptr<env_data> data;
+};
+
+env_data * env_engines(Napi::Env env) {
+    auto * holder = env.GetInstanceData<env_holder>();
+    return holder ? holder->data.get() : nullptr;
+}
 
 void close_all(env_data * data);
 
@@ -243,12 +251,12 @@ void register_exit_handler() {
     std::call_once(once, [] { std::atexit(close_all_at_exit); });
 }
 
-void forget_env(Napi::Env, env_data * data) {
+void forget_env(Napi::Env, env_holder * holder) {
     {
         std::lock_guard<std::mutex> lock(env_registry_mutex);
-        env_registry.erase(data);
+        env_registry.erase(holder->data.get());
     }
-    delete data;
+    delete holder;
 }
 
 Napi::Value make_error(Napi::Env env, const engine_error & error) {
@@ -271,10 +279,14 @@ void deliver_load(Napi::Env env, Napi::Function, load_context * context, load_re
     if (env == nullptr) {
         return;
     }
-    if (const auto * meta = std::get_if<std::string>(result.get())) {
-        context->deferred.Resolve(Napi::String::New(env, *meta));
-    } else {
-        context->deferred.Reject(make_error(env, std::get<engine_error>(*result)));
+    try {
+        if (const auto * meta = std::get_if<std::string>(result.get())) {
+            context->deferred.Resolve(Napi::String::New(env, *meta));
+        } else {
+            context->deferred.Reject(make_error(env, std::get<engine_error>(*result)));
+        }
+    } catch (const Napi::Error &) {
+        // the environment can no longer run JavaScript (e.g. a worker that's exiting): nothing to deliver to
     }
 }
 using load_tsfn = Napi::TypedThreadSafeFunction<load_context, load_result, deliver_load>;
@@ -299,26 +311,34 @@ void deliver_request_event(Napi::Env env, Napi::Function, request_context * cont
     if (env == nullptr) {
         return;
     }
-    if (!event->done) {
-        if (!context->on_chunk.IsEmpty() && context->callback_error.IsEmpty()) {
-            try {
-                context->on_chunk.Call({Napi::String::New(env, event->chunk)});
-            } catch (const Napi::Error & e) {
-                // the caller's chunk callback threw: stop the request and reject with what it threw
-                context->callback_error = Napi::Reference<Napi::Value>::New(e.Value(), 1);
-                context->request->stop = true;
+    try {
+        if (!event->done) {
+            if (!context->on_chunk.IsEmpty() && context->callback_error.IsEmpty()) {
+                // called through the C API, so that whatever the callback throws (even undefined) is kept as is
+                napi_value argv[] = {Napi::String::New(env, event->chunk)};
+                napi_value result;
+                if (napi_call_function(env, env.Undefined(), context->on_chunk.Value(), 1, argv, &result) ==
+                    napi_pending_exception) {
+                    // the caller's chunk callback threw: stop the request and reject with what it threw
+                    napi_value error;
+                    napi_get_and_clear_last_exception(env, &error);
+                    context->callback_error = Napi::Reference<Napi::Value>::New(Napi::Value(env, error), 1);
+                    context->request->stop = true;
+                }
             }
+            return;
         }
-        return;
+        if (!context->callback_error.IsEmpty()) {
+            context->deferred.Reject(context->callback_error.Value());
+            return;
+        }
+        Napi::Object response = Napi::Object::New(env);
+        response.Set("status", Napi::Number::New(env, event->response.status));
+        response.Set("body", Napi::String::New(env, event->response.body));
+        context->deferred.Resolve(response);
+    } catch (const Napi::Error &) {
+        // the environment can no longer run JavaScript (e.g. a worker that's exiting): nothing to deliver to
     }
-    if (!context->callback_error.IsEmpty()) {
-        context->deferred.Reject(context->callback_error.Value());
-        return;
-    }
-    Napi::Object response = Napi::Object::New(env);
-    response.Set("status", Napi::Number::New(env, event->response.status));
-    response.Set("body", Napi::String::New(env, event->response.body));
-    context->deferred.Resolve(response);
 }
 using request_tsfn = Napi::TypedThreadSafeFunction<request_context, request_event, deliver_request_event>;
 
@@ -346,11 +366,15 @@ void deliver_close(Napi::Env env, Napi::Function, close_context * context, int *
     if (core->close_thread.joinable()) {
         core->close_thread.join();
     }
-    for (auto & waiter : core->close_waiters) {
-        waiter.Resolve(env.Undefined());
+    try {
+        for (auto & waiter : core->close_waiters) {
+            waiter.Resolve(env.Undefined());
+        }
+    } catch (const Napi::Error &) {
+        // the environment can no longer run JavaScript (e.g. a worker that's exiting): nothing to deliver to
     }
     core->close_waiters.clear();
-    if (auto * data = env.GetInstanceData<env_data>()) {
+    if (auto * data = env_engines(env)) {
         data->engines.erase(core);
     }
 }
@@ -436,7 +460,7 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
 
     engine_wrap(const Napi::CallbackInfo & info) : Napi::ObjectWrap<engine_wrap>(info) {
         core = std::make_shared<engine_core>();
-        info.Env().GetInstanceData<env_data>()->engines.insert(core);
+        env_engines(info.Env())->engines.insert(core);
     }
 
     ~engine_wrap() override {
@@ -553,7 +577,17 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
             context->on_chunk = Napi::Persistent(info[2].As<Napi::Function>());
         }
 
-        std::vector<std::shared_ptr<request_state>> finished;
+        // threads of finished requests, reaped below and joined on every way out of this function
+        struct joiner {
+            std::vector<std::shared_ptr<request_state>> requests;
+            ~joiner() {
+                for (auto & request : requests) {
+                    if (request->thread.joinable()) {
+                        request->thread.join();
+                    }
+                }
+            }
+        } finished;
         {
             std::lock_guard<std::mutex> lock(core->mutex);
             if (core->state != engine_state::ready) {
@@ -569,7 +603,7 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
             auto & requests = core->requests;
             for (auto it = requests.begin(); it != requests.end();) {
                 if ((*it)->done) {
-                    finished.push_back(std::move(*it));
+                    finished.requests.push_back(std::move(*it));
                     it = requests.erase(it);
                 } else {
                     ++it;
@@ -615,11 +649,6 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
             // published only once its thread runs, so close() always has a thread to join
             requests.push_back(request);
         }
-        for (auto & request : finished) {
-            if (request->thread.joinable()) {
-                request->thread.join();
-            }
-        }
         return handle;
     }
 
@@ -643,39 +672,72 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
     std::shared_ptr<engine_core> core;
 };
 
-} // namespace
+// Runs every closer registered on this Node environment's exit hooks (see install_exit_hooks()).
+void run_closers(Napi::Env env) {
+    Napi::Object process = env.Global().Get("process").As<Napi::Object>();
+    Napi::Value hooks = process.Get(Napi::Symbol::For(env, "llama-cpp-wrapper.exit"));
+    if (!hooks.IsObject()) {
+        return;
+    }
+    Napi::Array closers = hooks.As<Napi::Object>().Get("closers").As<Napi::Array>();
+    for (uint32_t i = 0; i < closers.Length(); i++) {
+        closers.Get(i).As<Napi::Function>().Call({});
+    }
+}
 
-void engine_init(Napi::Env env, Napi::Object exports) {
-    // the module can be initialized more than once in one environment (process.dlopen of the same file)
-    if (env.GetInstanceData<env_data>() == nullptr) {
-        auto * data = new env_data();
-        {
-            std::lock_guard<std::mutex> lock(env_registry_mutex);
-            env_registry.insert(data);
-        }
-        env.SetInstanceData<env_data, forget_env>(data);
-        env.AddCleanupHook([data] { close_all(data); });
-        // The engines must be closed before exit() runs the C++ exit handlers, among them the destructors of
-        // llama.cpp's function-local statics (e.g. the Vulkan shader cache) that a running model still uses.
-        // process.exit() and uncaught exceptions emit 'exit' first: this listener goes first, so another listener
-        // that throws or exits can't skip it. Every exit path ends in process.reallyExit, which is wrapped too.
-        Napi::Object process = env.Global().Get("process").As<Napi::Object>();
+/*
+ * Makes sure this module instance's engines are closed before exit() runs the C++ exit handlers, among them the
+ * destructors of llama.cpp's function-local statics (e.g. the Vulkan shader cache) that a running model still uses.
+ * process.exit() and uncaught exceptions emit 'exit' first: one listener, prepended so that another listener that
+ * throws or exits can't skip it. Every exit path ends in process.reallyExit, which is wrapped too. Both are installed
+ * once per Node environment (process.dlopen creates a module instance each time) and run every instance's closer.
+ */
+void install_exit_hooks(Napi::Env env, const std::shared_ptr<env_data> & data) {
+    Napi::Object process = env.Global().Get("process").As<Napi::Object>();
+    Napi::Symbol key = Napi::Symbol::For(env, "llama-cpp-wrapper.exit");
+    if (!process.Get(key).IsObject()) {
+        Napi::Object hooks = Napi::Object::New(env);
+        hooks.Set("closers", Napi::Array::New(env));
+        hooks.Set("reallyExit", process.Get("reallyExit"));
+        process.Set(key, hooks);
         process.Get("prependListener")
             .As<Napi::Function>()
-            .Call(process, {Napi::String::New(env, "exit"),
-                            Napi::Function::New(env, [data](const Napi::CallbackInfo &) { close_all(data); })});
-        Napi::Value really_exit = process.Get("reallyExit");
-        if (really_exit.IsFunction()) {
-            data->really_exit = Napi::Persistent(really_exit.As<Napi::Function>());
-            process.Set("reallyExit", Napi::Function::New(env, [data](const Napi::CallbackInfo & info) {
-                            close_all(data);
+            .Call(process,
+                  {Napi::String::New(env, "exit"),
+                   Napi::Function::New(env, [](const Napi::CallbackInfo & info) { run_closers(info.Env()); })});
+        if (hooks.Get("reallyExit").IsFunction()) {
+            process.Set("reallyExit", Napi::Function::New(env, [](const Napi::CallbackInfo & info) {
+                            run_closers(info.Env());
+                            Napi::Object process = info.Env().Global().Get("process").As<Napi::Object>();
+                            Napi::Object hooks =
+                                process.Get(Napi::Symbol::For(info.Env(), "llama-cpp-wrapper.exit")).As<Napi::Object>();
                             std::vector<napi_value> args(info.Length());
                             for (size_t i = 0; i < info.Length(); i++) {
                                 args[i] = info[i];
                             }
-                            return data->really_exit.Call(info.This(), args);
+                            return hooks.Get("reallyExit").As<Napi::Function>().Call(info.This(), args);
                         }));
         }
     }
+    Napi::Array closers = process.Get(key).As<Napi::Object>().Get("closers").As<Napi::Array>();
+    closers.Set(closers.Length(),
+                Napi::Function::New(env, [weak = std::weak_ptr<env_data>(data)](const Napi::CallbackInfo &) {
+                    if (auto data = weak.lock()) {
+                        close_all(data.get());
+                    }
+                }));
+}
+
+} // namespace
+
+void engine_init(Napi::Env env, Napi::Object exports) {
+    auto data = std::make_shared<env_data>();
+    {
+        std::lock_guard<std::mutex> lock(env_registry_mutex);
+        env_registry.insert(data.get());
+    }
+    env.SetInstanceData<env_holder, forget_env>(new env_holder{data});
+    env.AddCleanupHook([raw = data.get()] { close_all(raw); });
+    install_exit_hooks(env, data);
     exports.Set("Engine", engine_wrap::define(env));
 }

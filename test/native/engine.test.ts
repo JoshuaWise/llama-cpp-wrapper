@@ -227,6 +227,17 @@ describe('engine lifecycle', () => {
 		await expect(req.promise).rejects.toBe(thrown);
 	});
 
+	it('rejects with undefined when a chunk callback throws undefined', async () => {
+		const req = engine.request(
+			'chat_completions',
+			chatBody('Once upon a time', 200, true),
+			() => {
+				throw undefined;
+			}
+		);
+		await expect(req.promise).rejects.toBeUndefined();
+	});
+
 	it('reports llama.cpp errors as responses', async () => {
 		const bad = await engine.request('chat_completions', '{not json').promise;
 		expect(bad.status).toBe(400);
@@ -670,6 +681,66 @@ describe('process integration', () => {
 			status: 0,
 		});
 		expect(JSON.parse(child.last)).toEqual({ ok: true });
+	});
+
+	it('survives a worker that exits or throws with a load, request, or close in flight', () => {
+		const inFlight = {
+			load: `engine.load(${JSON.stringify(storiesArgs)}).catch(() => {});`,
+			request: `await engine.load(${JSON.stringify(storiesArgs)});
+				engine.request('chat_completions', ${JSON.stringify(chatBody('Once upon a time', 10_000, true))}, () => {});`,
+			close: `await engine.load(${JSON.stringify(storiesArgs)});
+				engine.request('chat_completions', ${JSON.stringify(chatBody('Once upon a time', 10_000, true))}, () => {});
+				engine.close();`,
+		};
+		for (const [work, start] of Object.entries(inFlight)) {
+			for (const end of ['process.exit(0)', 'throw new Error("worker")']) {
+				const worker = `
+					const m = { exports: {} };
+					process.dlopen(m, ${JSON.stringify(addonPath)});
+					const engine = new m.exports.Engine();
+					(async () => {
+						${start}
+						setTimeout(() => { ${end}; }, 10);
+					})();
+				`;
+				const script = `
+					const { Worker } = require('node:worker_threads');
+					const w = new Worker(${JSON.stringify(worker)}, { eval: true });
+					w.on('error', () => {});
+					await new Promise((resolve) => w.on('exit', resolve));
+					console.log(JSON.stringify({ ok: true }));
+				`;
+				const child = inChild(script);
+				expect({ work, end, signal: child.signal, status: child.status }).toEqual(
+					{
+						work,
+						end,
+						signal: null,
+						status: 0,
+					}
+				);
+			}
+		}
+	});
+
+	it('installs one set of exit hooks however often the addon is loaded', () => {
+		const script = `
+			for (let i = 0; i < 12; i++) {
+				const m = { exports: {} };
+				process.dlopen(m, ${JSON.stringify(addonPath)});
+			}
+			const engine = new addon.Engine();
+			await engine.load(${JSON.stringify(storiesArgs)});
+			engine.request('chat_completions', ${JSON.stringify(chatBody('Once upon a time', 10_000, true))}, () => {});
+			console.log(JSON.stringify({ listeners: process.listenerCount('exit') }));
+			setTimeout(() => process.exit(0), 5);
+		`;
+		const child = inChild(script);
+		expect({ signal: child.signal, status: child.status }).toEqual({
+			signal: null,
+			status: 0,
+		});
+		expect(JSON.parse(child.last)).toEqual({ listeners: 1 });
 	});
 
 	it('exits cleanly with engines still loaded and requests in flight', () => {
