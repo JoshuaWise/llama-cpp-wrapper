@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 
 // Runs build-native.mjs with arguments it must reject before building anything.
 function rejected(args: string[]) {
@@ -31,12 +32,21 @@ describe('build-native.mjs', () => {
 
 	it('rejects malformed or empty pass-through definitions', () => {
 		for (const arg of ['-DGGML_NATIVE=', 'GGML_NATIVE=ON', '-D GGML_NATIVE=ON']) {
-			expect(rejected(['--', arg]).status).not.toBe(0);
+			const result = rejected(['--', arg]);
+			expect(result.status).not.toBe(0);
+			expect(result.stderr).toContain(
+				'extra CMake arguments must be -DOPTION=value'
+			);
 		}
 	});
 
-	it('builds in Node-API mode, which needs no Node headers download', () => {
-		const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-		expect(pkg.binary.napi_versions).toContain(10);
+	it('built in Node-API mode, without downloading Node headers', () => {
+		const cache = fs.readFileSync(
+			path.join('build', `${process.platform}-${process.arch}`, 'CMakeCache.txt'),
+			'utf8'
+		);
+		const include = /^CMAKE_JS_INC:[A-Z]+=(.*)$/m.exec(cache)?.[1] ?? '';
+		expect(include).toContain('node-api-headers');
+		expect(include).not.toContain('.cmake-js');
 	});
 });

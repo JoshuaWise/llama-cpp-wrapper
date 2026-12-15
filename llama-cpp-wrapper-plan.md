@@ -380,7 +380,7 @@ Exit: a written note of results, the list of required upstream patches, and eith
 
 > **Status: implemented (awaiting review).**
 >
-> - `ping()` loads the backends and returns the registered backend names, which the tests use to check backend loading (including from a copied directory, where `/proc/self/maps` confirms every llama.cpp library came from the copy).
+> - `ping()` loads the backends and returns the registered backend names, which the tests use to check backend loading (including from a copied directory, where `process.report`'s list of loaded shared objects confirms every llama.cpp library came from the copy).
 > - Verified on linux-arm64 (Vulkan + all arm64 CPU variants): every staged binary has an rpath of `$ORIGIN` only and needs only system libraries (and `libvulkan.so.1` for the Vulkan backend). `libggml-vulkan.so` is 13 MB and the whole linux-arm64 directory 38 MB.
 > - The macOS build and the CI workflow couldn't be run in this environment; whether GitHub's macOS runners expose a usable Metal device is still to be confirmed on the first CI run.
 > - The Vulkan backend builds shaderc as a nested CMake build; `build-native.mjs` caps its parallelism (`CMAKE_BUILD_PARALLEL_LEVEL`) and the outer job count by available memory, since compiling llama.cpp needs ~1.5 GB per job.

@@ -4,26 +4,32 @@
 #include "llama.h"
 
 #include <dlfcn.h>
+#include <stdlib.h>
 
 #include <mutex>
 #include <stdexcept>
 
-// The directory containing this addon's own file, found from one of its symbols so that no path needs to be passed
-// in or read from the environment.
-static std::string addon_dir() {
+// The directory containing this addon's own file (absolute, symlinks resolved), set once by backend_locate().
+static std::string addon_dir;
+
+void backend_locate() {
     Dl_info info;
-    if (dladdr(reinterpret_cast<void *>(&addon_dir), &info) == 0 || info.dli_fname == nullptr) {
+    if (dladdr(reinterpret_cast<void *>(&backend_locate), &info) == 0 || info.dli_fname == nullptr) {
         throw std::runtime_error("cannot locate the llama-cpp-wrapper addon file");
     }
-    std::string path = info.dli_fname;
-    const size_t slash = path.find_last_of('/');
-    return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+    char * resolved = realpath(info.dli_fname, nullptr);
+    if (resolved == nullptr) {
+        throw std::runtime_error(std::string("cannot resolve the addon's path: ") + info.dli_fname);
+    }
+    std::string path = resolved;
+    free(resolved);
+    addon_dir = path.substr(0, path.find_last_of('/'));
 }
 
 void backend_init() {
     static std::once_flag once;
     std::call_once(once, [] {
-        ggml_backend_load_all_from_path(addon_dir().c_str());
+        ggml_backend_load_all_from_path(addon_dir.c_str());
         llama_backend_init();
         llama_numa_init(GGML_NUMA_STRATEGY_DISABLED);
     });

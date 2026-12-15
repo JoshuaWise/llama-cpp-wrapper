@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,7 +20,16 @@ const RESERVED_OPTIONS = new Set([
 	'LLAMA_BUILD_NUMBER',
 	'LLAMA_BUILD_COMMIT',
 	'GGML_CUDA',
-	...SANITIZERS.map((s) => `LLAMA_SANITIZE_${s.toUpperCase()}`),
+	...SANITIZERS.flatMap((s) => [
+		`LLAMA_SANITIZE_${s.toUpperCase()}`,
+		`GGML_SANITIZE_${s.toUpperCase()}`,
+	]),
+	'CMAKE_INSTALL_RPATH',
+	'CMAKE_BUILD_WITH_INSTALL_RPATH',
+	'CMAKE_INSTALL_NAME_DIR',
+	'CMAKE_LIBRARY_OUTPUT_DIRECTORY',
+	'CMAKE_RUNTIME_OUTPUT_DIRECTORY',
+	'CMAKE_OSX_ARCHITECTURES',
 	'BUILD_SHARED_LIBS',
 	'GGML_BACKEND_DL',
 	'LLAMA_BUILD_COMMON',
@@ -146,23 +156,26 @@ function llamaBuild() {
 
 // Compiling llama.cpp needs roughly 1.5 GB of memory per job; more jobs than that get killed by the OOM killer.
 function jobCount() {
-	const byMemory = Math.max(1, Math.floor(os.totalmem() / (1.5 * 1024 ** 3)));
+	const memory = Math.min(os.totalmem(), process.constrainedMemory() || Infinity);
+	const byMemory = Math.max(1, Math.floor(memory / (1.5 * 1024 ** 3)));
 	return Math.min(os.availableParallelism(), byMemory);
 }
 
 // Configures (always, so every option takes effect) and builds into a directory specific to the configuration.
-function configureAndBuild(options, buildDir) {
-	const build = llamaBuild();
+function configureAndBuild(options, buildDir, build) {
 	const defines = {
 		CMAKE_BUILD_TYPE: options.debug ? 'Debug' : 'Release',
 		LLAMA_BUILD_NUMBER: build.number,
 		LLAMA_BUILD_COMMIT: build.commit,
 		GGML_CUDA: options.cuda ? 'ON' : 'OFF',
 		...Object.fromEntries(
-			SANITIZERS.map((s) => [
-				`LLAMA_SANITIZE_${s.toUpperCase()}`,
-				options.sanitize === s ? 'ON' : 'OFF',
-			])
+			SANITIZERS.flatMap((s) => {
+				const on = options.sanitize === s ? 'ON' : 'OFF';
+				return [
+					[`LLAMA_SANITIZE_${s.toUpperCase()}`, on],
+					[`GGML_SANITIZE_${s.toUpperCase()}`, on],
+				];
+			})
 		),
 		...options.defines,
 	};
@@ -201,15 +214,9 @@ function sonameOf(file) {
 	return /\(SONAME\)\s+Library soname: \[([^\]]+)\]/.exec(out)?.[1] ?? null;
 }
 
-// Copies the addon and every shared library beside it into prebuilds/<platform>/. Symlinks are resolved, and each
-// library is staged under the name its dependents load it by, because npm doesn't pack symlinks. The directory is
-// assembled next to its final location and renamed into place, so it's never left half-populated.
-function stage(buildDir) {
-	const binDir = path.join(buildDir, 'bin');
-	const tmpDir = `${stageDir}.tmp-${process.pid}`;
-	fs.rmSync(tmpDir, { recursive: true, force: true });
-	fs.mkdirSync(tmpDir, { recursive: true });
-
+// Copies the addon and every shared library beside it into `dir`. Symlinks are resolved, and each library is staged
+// under the name its dependents load it by, because npm doesn't pack symlinks.
+function stageInto(binDir, dir) {
 	const staged = new Map();
 	for (const name of fs.readdirSync(binDir).sort()) {
 		const file = path.join(binDir, name);
@@ -217,10 +224,13 @@ function stage(buildDir) {
 		const isLib = name.startsWith('lib') && /\.(so(\.\d+)*|dylib)$/.test(name);
 		if ((!isAddon && !isLib) || fs.lstatSync(file).isSymbolicLink()) continue;
 		const target = isAddon ? name : (sonameOf(file) ?? name);
-		if (staged.has(target))
-			fail(`both ${staged.get(target)} and ${name} would be staged as ${target}`);
+		if (staged.has(target)) {
+			throw new Error(
+				`both ${staged.get(target)} and ${name} would be staged as ${target}`
+			);
+		}
 		staged.set(target, name);
-		const dest = path.join(tmpDir, target);
+		const dest = path.join(dir, target);
 		fs.copyFileSync(file, dest);
 		if (process.platform === 'darwin') {
 			execFileSync('codesign', ['--force', '--sign', '-', dest], {
@@ -228,23 +238,53 @@ function stage(buildDir) {
 			});
 		}
 	}
-	if (!staged.has('llama-cpp-wrapper.node'))
-		fail(`the build produced no llama-cpp-wrapper.node in ${binDir}`);
-	fs.rmSync(stageDir, { recursive: true, force: true });
-	fs.renameSync(tmpDir, stageDir);
-	console.log(`staged ${staged.size} files into ${path.relative(root, stageDir)}/`);
+	if (!staged.has('llama-cpp-wrapper.node')) {
+		throw new Error(`the build produced no llama-cpp-wrapper.node in ${binDir}`);
+	}
+}
+
+// Stages the build into prebuilds/<platform>/. The files are assembled outside prebuilds/ first, so that a failure
+// can't leave a partial directory there to be tested or published.
+function stage(buildDir) {
+	const tmpDir = fs.mkdtempSync(
+		path.join(os.tmpdir(), `llama-cpp-wrapper-${platform}-`)
+	);
+	try {
+		stageInto(path.join(buildDir, 'bin'), tmpDir);
+		fs.mkdirSync(path.dirname(stageDir), { recursive: true });
+		fs.cpSync(tmpDir, stageDir, { recursive: true });
+	} catch (err) {
+		fs.rmSync(stageDir, { recursive: true, force: true });
+		fail(`staging failed: ${err.message}`);
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+	console.log(
+		`staged ${fs.readdirSync(stageDir).length} files into ${path.relative(root, stageDir)}/`
+	);
 }
 
 // Builds the addon for the host platform and stages it into prebuilds/<platform>-<arch>/ (developers and CI only).
 const options = parseArgs(process.argv.slice(2));
+// every configuration gets its own build directory, because CMake keeps cached option values across configures
+const definesKey = Object.keys(options.defines).length
+	? crypto
+			.createHash('sha256')
+			.update(JSON.stringify(Object.entries(options.defines).sort()))
+			.digest('hex')
+			.slice(0, 8)
+	: null;
 const variant = [
 	options.cuda && 'cuda',
 	options.debug && 'debug',
 	options.sanitize,
+	definesKey,
 ].filter(Boolean);
 const buildDir = path.join(root, 'build', [platform, ...variant].join('-'));
+// checked before anything is patched, so a submodule at the wrong commit fails with the right message
+const build = llamaBuild();
 // a failed build must not leave an older prebuild in place for the tests to pick up
 fs.rmSync(stageDir, { recursive: true, force: true });
 applyPatches();
-configureAndBuild(options, buildDir);
+configureAndBuild(options, buildDir, build);
 stage(buildDir);

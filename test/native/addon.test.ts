@@ -29,6 +29,16 @@ function probe(file: string, env: NodeJS.ProcessEnv = process.env) {
 	return report;
 }
 
+// Runs a binary-inspection tool (readelf, otool), failing the test if it can't.
+function inspect(tool: string, args: string[]): string {
+	const result = spawnSync(tool, args, { encoding: 'utf8' });
+	if (result.status !== 0)
+		throw new Error(
+			`${tool} ${args.join(' ')} failed: ${result.error ?? result.stderr}`
+		);
+	return result.stdout;
+}
+
 describe('native addon', () => {
 	it('exports the llama.cpp build it was compiled from', () => {
 		const { llamaCppTag } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
@@ -55,7 +65,10 @@ describe('native addon', () => {
 		}
 	});
 
-	it('ignores other llama.cpp libraries on LD_LIBRARY_PATH', () => {
+	// DT_RPATH precedence over LD_LIBRARY_PATH is a Linux guarantee; on macOS, DYLD_LIBRARY_PATH always wins
+	const linuxOnly = process.platform === 'linux' ? it : it.skip;
+
+	linuxOnly('ignores other llama.cpp libraries on LD_LIBRARY_PATH', () => {
 		// a directory of mismatched libraries under the names the addon loads; picking one up would kill the process
 		const decoys = fs.mkdtempSync(
 			path.join(os.tmpdir(), 'llama-cpp-wrapper-decoys-')
@@ -76,7 +89,6 @@ describe('native addon', () => {
 			const report = probe(path.join(prebuildDir, 'llama-cpp-wrapper.node'), {
 				...process.env,
 				LD_LIBRARY_PATH: decoys,
-				DYLD_LIBRARY_PATH: decoys,
 			});
 			for (const lib of report.libs)
 				expect(fs.realpathSync(path.dirname(lib))).toBe(
@@ -94,15 +106,33 @@ describe('native addon', () => {
 			const file = path.join(prebuildDir, name);
 			const soname =
 				process.platform === 'darwin'
-					? spawnSync('otool', ['-D', file], { encoding: 'utf8' })
-							.stdout.trim()
-							.split('\n')[1]
+					? inspect('otool', ['-D', file]).trim().split('\n')[1]
 					: /Library soname: \[([^\]]+)\]/.exec(
-							spawnSync('readelf', ['-d', file], { encoding: 'utf8' })
-								.stdout
+							inspect('readelf', ['-d', file])
 						)?.[1];
 			// backend modules have no SONAME and are found by file name
 			if (soname) expect(path.basename(soname)).toBe(name);
+		}
+	});
+
+	it('finds its libraries only relative to itself', () => {
+		for (const name of fs.readdirSync(prebuildDir)) {
+			const file = path.join(prebuildDir, name);
+			if (process.platform === 'darwin') {
+				const rpaths = [
+					...inspect('otool', ['-l', file]).matchAll(
+						/cmd LC_RPATH\n.*\n\s*path (\S+)/g
+					),
+				];
+				expect(rpaths.map((m) => m[1])).toEqual(['@loader_path']);
+			} else {
+				const dynamic = inspect('readelf', ['-d', file]);
+				expect(
+					/\((RPATH|RUNPATH)\)\s+Library \w+: \[([^\]]*)\]/g
+						.exec(dynamic)
+						?.slice(1)
+				).toEqual(['RPATH', '$ORIGIN']);
+			}
 		}
 	});
 

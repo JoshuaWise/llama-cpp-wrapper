@@ -34,7 +34,7 @@ jobs:
 
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
-        run: brew install ninja clang-format
+        run: brew install ninja
 
       - run: npm ci
 
@@ -47,6 +47,8 @@ jobs:
         run: npm test -- --runInBand
 
       - name: Check formatting
+        # one job only: the two runners ship different clang-format versions
+        if: runner.os == 'Linux'
         run: |
           npx prettier --check "src/ts/**" "test/**" "scripts/**"
           clang-format --dry-run --Werror src/native/*.cpp src/native/*.h

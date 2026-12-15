@@ -17,6 +17,10 @@ else()
     set(CMAKE_INSTALL_RPATH "$ORIGIN")
 endif()
 
+# cmake-js adds `-undefined dynamic_lookup` (macOS) to every shared library; only the addon needs it (Node's own
+# symbols resolve at load time), and llama.cpp's libraries must still fail to link on a missing symbol.
+string(REPLACE "-undefined dynamic_lookup" "" CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS}")
+
 # Linux: DT_RPATH instead of DT_RUNPATH, so that $ORIGIN takes precedence over LD_LIBRARY_PATH and the addon never
 # picks up another llama.cpp installation's libraries.
 if (NOT APPLE)
@@ -67,8 +71,20 @@ target_include_directories(llama-cpp-wrapper PRIVATE
     ${CMAKE_SOURCE_DIR}/deps/llama.cpp/tools/server
     ${CMAKE_SOURCE_DIR}/deps/llama.cpp/tools/mtmd
     ${CMAKE_SOURCE_DIR}/deps/llama.cpp)
-target_compile_definitions(llama-cpp-wrapper PRIVATE NAPI_VERSION=10 NAPI_CPP_EXCEPTIONS NODE_ADDON_API_DISABLE_DEPRECATED)
+# NODE_ADDON_API_CPP_EXCEPTIONS_ALL: a C++ exception that reaches a JS callback becomes a JS error instead of
+# terminating the process
+target_compile_definitions(llama-cpp-wrapper PRIVATE
+    NAPI_VERSION=10 NAPI_CPP_EXCEPTIONS NODE_ADDON_API_CPP_EXCEPTIONS_ALL NODE_ADDON_API_DISABLE_DEPRECATED)
 target_link_libraries(llama-cpp-wrapper PRIVATE server-context ${CMAKE_JS_LIB})
 if (APPLE)
     target_link_options(llama-cpp-wrapper PRIVATE -undefined dynamic_lookup)
 endif()
+
+# llama.cpp's sanitizer options instrument only its own directories; the addon's threads need it too
+foreach(sanitizer ADDRESS THREAD UNDEFINED)
+    if (LLAMA_SANITIZE_${sanitizer})
+        string(TOLOWER ${sanitizer} flag)
+        target_compile_options(llama-cpp-wrapper PRIVATE -fsanitize=${flag} -fno-omit-frame-pointer)
+        target_link_options(llama-cpp-wrapper PRIVATE -fsanitize=${flag})
+    endif()
+endforeach()

@@ -18,6 +18,7 @@ static Napi::Value ping(const Napi::CallbackInfo & info) {
 }
 
 static Napi::Object init(Napi::Env env, Napi::Object exports) {
+    backend_locate();
     const std::string build = "b" + std::to_string(llama_build_number()) + " (" + llama_commit() + ")";
     exports.Set("llamaCppBuild", Napi::String::New(env, build));
     exports.Set("ping", Napi::Function::New(env, ping, "ping"));
