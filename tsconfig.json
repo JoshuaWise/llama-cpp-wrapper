@@ -1,0 +1,21 @@
+{
+	"include": ["./src"],
+	"compilerOptions": {
+		"outDir": "./dist",
+		"target": "es2024",
+		"lib": ["es2024", "esnext.float16"],
+		"module": "commonjs",
+		"moduleResolution": "node",
+		"esModuleInterop": true,
+		"resolveJsonModule": false,
+		"declaration": false,
+		"strict": true,
+		"noUnusedLocals": true,
+		"noUnusedParameters": true,
+		"noImplicitReturns": true,
+		"noFallthroughCasesInSwitch": true,
+		"noEmitOnError": false,
+		"forceConsistentCasingInFileNames": true,
+		"skipLibCheck": true
+	}
+}

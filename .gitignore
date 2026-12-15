@@ -1,0 +1,16 @@
+.DS_Store
+.env
+.log
+.logs
+TODO
+log/
+logs/
+temp/
+tmp/
+dist/
+dst/
+build/
+node_modules/
+.local/
+AGENTS.md
+.claude/settings.local.json
