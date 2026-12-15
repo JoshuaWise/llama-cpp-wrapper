@@ -252,10 +252,12 @@ function cmakeDefines(options, build) {
 		...PUBLISHED_DEFAULTS,
 		...options.defines,
 	};
-	// line tables let GCC's sanitizer runtimes name frames (needed for suppressions); Debug builds have them already
+	// line tables let GCC's sanitizer runtimes name frames (needed for suppressions); Debug builds have them already.
+	// For TSan, libstdc++'s assertions also stop std::string's members running from the uninstrumented libstdc++
+	// (its extern templates), where TSan can't see their memory accesses.
 	if (options.sanitize && !options.debug) {
 		defines.CMAKE_C_FLAGS_RELEASE ??= '-O3 -DNDEBUG -g1';
-		defines.CMAKE_CXX_FLAGS_RELEASE ??= '-O3 -DNDEBUG -g1';
+		defines.CMAKE_CXX_FLAGS_RELEASE ??= `-O3 -DNDEBUG -g1${options.sanitize === 'thread' ? ' -D_GLIBCXX_ASSERTIONS' : ''}`;
 	}
 	if (process.platform === 'darwin') defines.CMAKE_OSX_DEPLOYMENT_TARGET ??= '13.3';
 	return defines;

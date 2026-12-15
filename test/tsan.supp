@@ -1,7 +1,6 @@
-# ThreadSanitizer suppressions for `npm run test:tsan`. Uninstrumented code (Node, V8, ffmpeg) is ignored through
-# TSAN_OPTIONS=ignore_noninstrumented_modules=1 instead of being listed here.
-
-# Benign races inside llama.cpp, reviewed and left upstream:
-# - every server_context constructor sets mtmd's process-wide logger to the same callback
-race:mtmd_log_set
-race:mtmd_helper_log_set
+# ThreadSanitizer suppressions for `npm run test:tsan` (none: the races found in llama.cpp are fixed by patches/).
+#
+# Uninstrumented code (Node, V8, libuv, the Vulkan driver, ffmpeg) is ignored through
+# TSAN_OPTIONS=ignore_noninstrumented_modules=1 instead, which also hides a race whose other side runs there. The
+# build instantiates std::string itself (see build-native.mjs), so string accesses are seen; other libstdc++ code
+# that runs from the library (e.g. iostreams, locales) isn't.

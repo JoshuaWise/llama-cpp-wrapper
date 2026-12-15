@@ -1,0 +1,172 @@
+diff --git a/tools/mtmd/mtmd-helper-common.h b/tools/mtmd/mtmd-helper-common.h
+index 91b1df8..f3b3037 100644
+--- a/tools/mtmd/mtmd-helper-common.h
++++ b/tools/mtmd/mtmd-helper-common.h
+@@ -9,6 +9,7 @@
+ #include "llama-cpp.h"
+ #include "mtmd.h"
+ 
++#include <atomic>
+ #include <cstdarg>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -26,24 +27,27 @@ struct mtmd_helper_logger {
+         fflush(stderr);
+     };
+ 
+-    ggml_log_callback log_callback = default_callback;
+-    void * log_callback_user_data;
++    // atomic: every server context sets it while other threads log
++    std::atomic<ggml_log_callback> log_callback{default_callback};
++    std::atomic<void *> log_callback_user_data{nullptr};
+ 
+     void log_v(enum ggml_log_level level, const char * format, va_list args) {
+         if (format == NULL) {
+             return;
+         }
++        const ggml_log_callback callback = log_callback.load(std::memory_order_relaxed);
++        void * const user_data = log_callback_user_data.load(std::memory_order_relaxed);
+         va_list args_copy;
+         va_copy(args_copy, args);
+         char buffer[128];
+         int len = vsnprintf(buffer, 128, format, args);
+         if (len < 128) {
+-            log_callback(level, buffer, log_callback_user_data);
++            callback(level, buffer, user_data);
+         } else {
+             char * buffer2 = (char *) calloc(len + 1, sizeof(char));
+             vsnprintf(buffer2, len + 1, format, args_copy);
+             buffer2[len] = 0;
+-            log_callback(level, buffer2, log_callback_user_data);
++            callback(level, buffer2, user_data);
+             free(buffer2);
+         }
+         va_end(args_copy);
+diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
+index e710436..119dc26 100644
+--- a/tools/mtmd/mtmd-helper.cpp
++++ b/tools/mtmd/mtmd-helper.cpp
+@@ -50,8 +50,8 @@ void mtmd_helper_log_set(ggml_log_callback log_callback, void * user_data) {
+     if (log_callback == nullptr) {
+         log_callback = g_logger.default_callback;
+     }
+-    g_logger.log_callback = log_callback;
+-    g_logger.log_callback_user_data = user_data;
++    g_logger.log_callback.store(log_callback, std::memory_order_relaxed);
++    g_logger.log_callback_user_data.store(user_data, std::memory_order_relaxed);
+     mtmd_log_set(log_callback, user_data);
+ }
+ 
+diff --git a/tools/mtmd/mtmd-impl.h b/tools/mtmd/mtmd-impl.h
+index a120499..a38fce5 100644
+--- a/tools/mtmd/mtmd-impl.h
++++ b/tools/mtmd/mtmd-impl.h
+@@ -6,6 +6,7 @@
+ #include "mtmd.h"
+ 
+ #include <array>
++#include <atomic>
+ #include <climits>
+ #include <cmath>
+ #include <cstdarg>
+@@ -1045,28 +1046,34 @@ static void mtmd_log_callback_default(enum ggml_log_level level, const char * te
+     fflush(stderr);
+ }
+ 
++// atomic: every server context sets it while other threads log
+ struct mtmd_logger_state {
+-    ggml_log_callback log_callback;
+-    void * log_callback_user_data;
++    std::atomic<ggml_log_callback> log_callback;
++    std::atomic<void *> log_callback_user_data;
+ };
+ 
+ extern struct mtmd_logger_state g_logger_state;
+ 
++// set while mtmd_get_memory_usage() builds a throwaway context; per thread, so other threads keep logging
++extern thread_local bool g_logger_muted;
++
+ static void mtmd_log_internal_v(enum ggml_log_level level, const char * format, va_list args) {
+-    if (format == NULL) {
++    if (format == NULL || g_logger_muted) {
+         return;
+     }
++    const ggml_log_callback log_callback = g_logger_state.log_callback.load(std::memory_order_relaxed);
++    void * const log_callback_user_data = g_logger_state.log_callback_user_data.load(std::memory_order_relaxed);
+     va_list args_copy;
+     va_copy(args_copy, args);
+     char buffer[128];
+     int len = vsnprintf(buffer, 128, format, args);
+     if (len < 128) {
+-        g_logger_state.log_callback(level, buffer, g_logger_state.log_callback_user_data);
++        log_callback(level, buffer, log_callback_user_data);
+     } else {
+         char * buffer2 = (char *) calloc(len + 1, sizeof(char));
+         vsnprintf(buffer2, len + 1, format, args_copy);
+         buffer2[len] = 0;
+-        g_logger_state.log_callback(level, buffer2, g_logger_state.log_callback_user_data);
++        log_callback(level, buffer2, log_callback_user_data);
+         free(buffer2);
+     }
+     va_end(args_copy);
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index cb0d2b6..b5a2e70 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -5542,10 +5542,11 @@ mtmd_input_chunks * mtmd_test_create_input_chunks() {
+ }
+ 
+ struct mtmd_logger_state g_logger_state = {mtmd_log_callback_default, NULL};
++thread_local bool g_logger_muted = false;
+ 
+ void mtmd_log_set(ggml_log_callback log_callback, void * user_data) {
+-    g_logger_state.log_callback = log_callback ? log_callback : mtmd_log_callback_default;
+-    g_logger_state.log_callback_user_data = user_data;
++    g_logger_state.log_callback.store(log_callback ? log_callback : mtmd_log_callback_default, std::memory_order_relaxed);
++    g_logger_state.log_callback_user_data.store(user_data, std::memory_order_relaxed);
+ }
+ 
+ struct mtmd_caps mtmd_get_cap_from_file(const char * fname) {
+@@ -5669,10 +5670,6 @@ void mtmd_debug_preprocess_audio(mtmd_context * ctx, const std::vector<float> &
+     }
+ }
+ 
+-static void stub_log_callback(enum ggml_log_level, const char *, void *) {
+-    // do nothing
+-}
+-
+ int32_t mtmd_get_n_reallocs_unexpected(const mtmd_context * ctx) {
+     return ctx->backends->n_reallocs_unexpected;
+ }
+@@ -5688,15 +5685,18 @@ size_t mtmd_get_compute_buffer_size(const mtmd_context * ctx) {
+ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
+                                         struct mtmd_context_params ctx_params) {
+     mtmd::context_ptr ctx;
+-    auto saved_log_callback = g_logger_state.log_callback;
+-    auto saved_log_user_data = g_logger_state.log_callback_user_data;
+ 
+     ctx_params.progress_callback = nullptr;
+ 
+     try {
+-        mtmd_log_set(stub_log_callback, nullptr); // suppress logging
+-        ctx.reset(new mtmd_context(mmproj_fname, nullptr, ctx_params, true));
+-        mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback
++        {
++            // mutes this thread only: swapping the global logger would race with other threads logging or measuring
++            struct mute_scope {
++                mute_scope() { g_logger_muted = true; }
++                ~mute_scope() { g_logger_muted = false; }
++            } mute;
++            ctx.reset(new mtmd_context(mmproj_fname, nullptr, ctx_params, true));
++        }
+         // compute buffers are shared, weights are per model
+         std::map<ggml_backend_dev_t, size_t> total_mem = ctx->backends->get_mem_compute();
+         for (const auto * m : { ctx->models.v.get(), ctx->models.a.get(), ctx->models.gen_a.get() }) {
+@@ -5712,7 +5712,6 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
+         res.use_non_causal    = ctx->ctx_v ? mtmd_decode_use_non_causal(ctx.get(), nullptr) : false;
+         return res;
+     } catch (const std::exception & e) {
+-        mtmd_log_set(saved_log_callback, saved_log_user_data); // restore log callback
+         LOG_ERR("%s: error: %s\n", __func__, e.what());
+         return {{}, -1, false};
+     }

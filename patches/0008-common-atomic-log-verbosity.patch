@@ -74,10 +74,10 @@ index e143b2b..8000faf 100644
      }
  }
 diff --git a/common/log.h b/common/log.h
-index b55a7fd..15a5ca2 100644
+index b55a7fd..048e594 100644
 --- a/common/log.h
 +++ b/common/log.h
-@@ -41,7 +41,7 @@ enum log_colors {
+@@ -41,11 +41,11 @@ enum log_colors {
  // set via common_log_set_verbosity()
  int  common_log_get_verbosity_thold(void);
  
@@ -85,4 +85,9 @@ index b55a7fd..15a5ca2 100644
 +void common_log_set_verbosity_thold(int verbosity);
  
  bool common_log_get_jsonl(void);
+ 
+-void common_log_set_jsonl(bool jsonl); // not thread-safe
++void common_log_set_jsonl(bool jsonl);
+ 
+ int common_log_get_verbosity(enum ggml_log_level level);
  

@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index f425f7b..260a1cc 100644
+index f425f7b..819ea95 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -16601,9 +16601,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
@@ -9,8 +9,8 @@ index f425f7b..260a1cc 100644
 -    ctx->device->diag_cgraph = nullptr;
 -    ctx->device->diag_prev_start = -1;
 -    ctx->device->diag_prev_end = -1;
-+    // the device-lost diagnostics are only recorded (and read) with serialized submissions; other contexts on the
-+    // same device may be computing concurrently
++    // the device-lost diagnostics are only recorded (and read) with serialized submissions, so contexts computing
++    // concurrently on one device only share them in that debugging mode
 +    if (ctx->device->serialize_submissions) {
 +        ctx->device->diag_cgraph = nullptr;
 +        ctx->device->diag_prev_start = -1;
