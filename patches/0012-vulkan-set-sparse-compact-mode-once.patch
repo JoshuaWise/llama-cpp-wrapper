@@ -1,0 +1,22 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 819ea95..7af6ea8 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3947,7 +3947,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ 
+         // Fast ballot prefix-sum path when the device supports full subgroups; otherwise
+         // a shared-memory prefix-sum fallback. Both emit a deterministic ascending list.
+-        device->fa_sparse_compact_use_subgroups = device->subgroup_ballot && device->subgroup_require_full_support;
+         if (device->fa_sparse_compact_use_subgroups) {
+             const uint32_t compact_wg = std::max(device->subgroup_size, (compact_max / device->subgroup_size) * device->subgroup_size);
+             const uint32_t compact_num_sg = compact_wg / device->subgroup_size;
+@@ -5554,6 +5553,9 @@ vk_device ggml_vk_get_device(size_t idx) {
+                 subgroup_size_control_features.subgroupSizeControl;
+ 
+         device->subgroup_require_full_support = subgroup_size_control_features.computeFullSubgroups;
++        // set once here: ggml_vk_load_shaders() runs again whenever a context needs another pipeline, while other contexts
++        // on the device read this to pick one
++        device->fa_sparse_compact_use_subgroups = device->subgroup_ballot && device->subgroup_require_full_support;
+ 
+ #if defined(VK_KHR_cooperative_matrix)
+         device->coopmat_support = device->coopmat_support && coopmat_features.cooperativeMatrix;

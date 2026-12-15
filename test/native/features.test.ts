@@ -501,6 +501,42 @@ describe('video without ffmpeg (SmolVLM)', () => {
 	});
 });
 
+describe('concurrent projector loads (SmolVLM)', () => {
+	it("leave mtmd's logging working", () => {
+		// measuring a projector's memory used to swap mtmd's process-wide logger out and back, so two loads at once could
+		// leave it silenced; a later load must still log its projector (TSan also sees a race on the logger)
+		const options = {
+			model: models.smolvlm,
+			mmproj: models.smolvlmMmproj,
+			contextSize: 2048,
+			parallel: 1,
+			args: ['--log-verbosity', '4', '--no-warmup'],
+		};
+		const script = `
+			const { loadEngine } = require(${JSON.stringify(path.resolve('dist/index'))});
+			(async () => {
+				for (let i = 0; i < 3; i++) {
+					const engines = await Promise.all([0, 1].map(() => loadEngine(${JSON.stringify(options)})));
+					await Promise.all(engines.map((e) => e.close()));
+				}
+				console.error('MARKER');
+				await (await loadEngine(${JSON.stringify(options)})).close();
+			})();
+		`;
+		const child = spawnSync(process.execPath, ['-e', script], {
+			encoding: 'utf8',
+			timeout: 600_000,
+		});
+		expect({
+			status: child.status,
+			stderr: child.status === 0 ? '' : child.stderr,
+		}).toEqual({ status: 0, stderr: '' });
+		const after = child.stderr.slice(child.stderr.indexOf('MARKER'));
+		expect(after).toContain('MARKER');
+		expect(after).toMatch(/load_hparams: projector: +idefics3/);
+	});
+});
+
 describe('load options', () => {
 	it('passes the KV cache type to llama.cpp', async () => {
 		await expect(
