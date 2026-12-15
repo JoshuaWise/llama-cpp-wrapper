@@ -138,27 +138,55 @@ function run(cmd, args, env = process.env) {
 	if (result.status !== 0) fail(`${cmd} failed with exit code ${result.status}`);
 }
 
-// Applies each patch in patches/ to the submodule unless it's already applied. Patches apply in filename order.
+// Applies the patches in patches/ to the submodule (in filename order) that aren't applied yet. What's applied is found
+// by comparing whole trees with the tree after each prefix of the series, because a later patch may change the context
+// an earlier one would need to reverse cleanly.
 function applyPatches() {
 	const patches = fs.existsSync(patchesDir)
 		? fs
 				.readdirSync(patchesDir)
 				.filter((f) => f.endsWith('.patch'))
 				.sort()
+				.map((name) => ({ name, file: path.join(patchesDir, name) }))
 		: [];
-	for (const name of patches) {
-		const file = path.join(patchesDir, name);
-		const check = (...args) =>
-			spawnSync('git', ['-C', llamaDir, 'apply', '--check', ...args, file], {
-				stdio: 'ignore',
-			}).status === 0;
-		if (check('--reverse')) continue;
-		if (!check()) {
-			fail(
-				`patch ${name} doesn't apply to deps/llama.cpp; if the submodule has changes from an older version of `
-					+ 'the patches, reset it with: git -C deps/llama.cpp checkout -- . && git -C deps/llama.cpp clean -fd'
-			);
+	// trees are built in a scratch index, leaving the submodule's own index alone
+	const indexDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llama-cpp-wrapper-index-'));
+	const env = { ...process.env, GIT_INDEX_FILE: path.join(indexDir, 'index') };
+	const scratch = (...args) =>
+		execFileSync('git', ['-C', llamaDir, ...args], {
+			encoding: 'utf8',
+			env,
+			stdio: ['ignore', 'pipe', 'pipe'],
+		}).trim();
+	// prefixes[k] is the tree with the first k patches applied
+	const prefixes = [];
+	let current;
+	try {
+		scratch('read-tree', 'HEAD');
+		prefixes.push(scratch('write-tree'));
+		for (const { name, file } of patches) {
+			try {
+				scratch('apply', '--cached', file);
+			} catch (err) {
+				if (err?.status === undefined) throw err;
+				fail(`patch ${name} doesn't apply to the pinned llama.cpp; update it`);
+			}
+			prefixes.push(scratch('write-tree'));
 		}
+		scratch('read-tree', 'HEAD');
+		scratch('add', '-A');
+		current = scratch('write-tree');
+	} finally {
+		fs.rmSync(indexDir, { recursive: true, force: true });
+	}
+	const applied = prefixes.lastIndexOf(current);
+	if (applied < 0) {
+		fail(
+			'deps/llama.cpp has changes other than the patches (e.g. from an older version of them); reset it with: '
+				+ 'git -C deps/llama.cpp checkout -- . && git -C deps/llama.cpp clean -fd'
+		);
+	}
+	for (const { name, file } of patches.slice(applied)) {
 		git('apply', file);
 		console.log(`applied ${name}`);
 	}
@@ -234,6 +262,11 @@ function cmakeDefines(options, build) {
 		...PUBLISHED_DEFAULTS,
 		...options.defines,
 	};
+	// line tables let GCC's sanitizer runtimes name frames (needed for suppressions); Debug builds have them already
+	if (options.sanitize && !options.debug) {
+		defines.CMAKE_C_FLAGS_RELEASE ??= '-O3 -DNDEBUG -g1';
+		defines.CMAKE_CXX_FLAGS_RELEASE ??= '-O3 -DNDEBUG -g1';
+	}
 	if (process.platform === 'darwin') defines.CMAKE_OSX_DEPLOYMENT_TARGET ??= '13.3';
 	return defines;
 }
