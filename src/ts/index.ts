@@ -1,5 +1,7 @@
 import { makeApi, NativeBinding } from './api';
 
+export * from './public';
+
 const SUPPORTED_PLATFORMS = ['darwin-arm64', 'linux-x64', 'linux-arm64'];
 
 // Loads the prebuilt addon for the host. Unsupported platforms work too when built from source, which stages the
@@ -23,4 +25,4 @@ function loadNative(): NativeBinding {
 }
 
 // The API, backed by the host platform's prebuilt addon.
-export const { llamaCppBuild } = makeApi(loadNative());
+export const { llamaCppBuild, loadEngine } = makeApi(loadNative());

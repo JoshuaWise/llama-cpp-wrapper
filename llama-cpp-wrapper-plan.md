@@ -395,19 +395,26 @@ Exit: a written note of results, the list of required upstream patches, and eith
 - `backend.cpp`, `args.cpp` (with denylist), `gpu.cpp` (GPU-only enforcement), `engine.cpp` (load with progress-callback cancellation, loop thread, close, finalizer, env cleanup hook), `request.cpp` + `routes.cpp` (threaded requests, TSFN streaming, cancel flag).
 - Native integration tests for load/close/request/cancel.
 
-> **Status: implemented (awaiting review).**
+> **Status: done (clean after seven review rounds).**
 >
-> - The native layer exposes an `Engine` class: `load(args)` (resolves with the metadata JSON), `cancelLoad()`, `request(route, body, onChunk?)` → `{ promise, cancel }`, and an idempotent `close()`. Each runs on its own thread (load, loop, one per request, close); results reach JS through thread-safe functions. Rejections carry llama-server's `status` and `type` (plus `no_gpu_error` and `abort`).
+> - The native layer exposes an `Engine` class: `load(args)` (resolves with the metadata JSON), `cancelLoad()`, `request(route, body, onChunk?)` → `{ promise, cancel }`, and an idempotent `close()`. Each runs on its own thread (load, loop, one per request, close); results reach JS through thread-safe functions. Rejections carry llama-server's `status` and `type` (plus `no_gpu_error`, and `abort` for a cancelled load). A request stopped by `cancel()` resolves with 499 (`abort`), one stopped by `close()` with 503 (`unavailable_error`); a cancel wins over a later close, and a request that finished before either keeps its result.
 > - GPU-only rules are checked on the parsed `common_params` (so `LLAMA_ARG_*` variables and `config.ini` can't bypass them): an automatic layer count becomes "all", any explicit count is rejected, as are `--device none`, CPU devices, CPU tensor overrides (`-ot …=CPU`, `--cpu-moe`, `--n-cpu-moe`, `--n-cpu-ffn`), `--no-kv-offload`, `--no-op-offload`, `--no-mmproj-offload`, a CPU projector device, and `--moe-cache-cpu-share`. Download sources are rejected after parsing as well.
 > - Found and fixed while testing:
 >   - `--fit` swaps llama.cpp's process-global logger for one pointing at a stack object; two engines loading at once crashed. Patch 6 makes that log demotion thread-local (in `common_log_default_callback`), and the addon calls `common_init()` once, as `llama-server` does, which also makes `--log-verbosity` apply to llama.cpp's own logs.
 >   - `server_context::load_model` replaced the caller's `load_progress_callback`, so loads couldn't be cancelled; patch 5 chains it.
->   - `process.exit()` skips Node's environment cleanup hooks, so engines kept decoding while the GPU driver's exit handlers tore the device down (an intermittent crash at exit). The addon registers its own exit handler after the backends load, so it runs before the driver's, and closes every engine.
-> - Native integration tests run on Mesa's software Vulkan device here (`GGML_VK_VISIBLE_DEVICES=0`), covering load/close, streamed and plain requests, cancellation (generation, prompt, load), close during load and during requests, two engines at once, `-np 2`, every CPU-placement setting (also via environment variables), invalid and exiting arguments (also from `config.ini`), no-GPU failure, backends loaded only from the addon's own directory, GC without close, and process exit with requests in flight (repeated, since that race is intermittent).
+>   - `process.exit()` skips Node's environment cleanup hooks, so engines kept decoding while C++ exit handlers destroyed state llama.cpp still used (function-local statics such as the Vulkan shader cache, and the GPU driver's own handlers): crashes or hangs at exit. Every engine is closed first, from a prepended `'exit'` listener and a `process.reallyExit` wrapper (installed once per Node environment, holding only native state); an `atexit` handler is the last resort.
+>   - A worker exiting or being terminated with work in flight could abort the whole process (node-addon-api errors that couldn't be thrown); result delivery tolerates a dead environment and the addon builds with `NODE_API_SWALLOW_UNTHROWABLE_EXCEPTIONS`.
+>   - `--sleep-idle-seconds` is rejected (a close during the wake-up could hang); patch 7 fixes a `localtime` race found with TSan.
+> - Native integration tests run on Mesa's software Vulkan device here (`GGML_VK_VISIBLE_DEVICES=0`), covering load/close, streamed and plain requests, cancellation (generation, prompt, load), close during load and during requests, two engines at once, `-np 2`, every CPU-placement setting (also via environment variables), invalid and exiting arguments (also from `config.ini`), no-GPU failure, backends loaded only from the addon's own directory, GC without close, process exit (also mid-load, during the first request's shader compilation, via uncaught exceptions, other exit listeners, and `reallyExit`), and engines in workers that exit, throw, or are terminated with work in flight.
 
 ### Phase 3 — TypeScript layer
 
 - `api.ts` (`makeApi`), the `"."` and per-platform entry points, `Engine`, `options.ts`, `sse.ts`, `chat-stream.ts`, `errors.ts`, `types.ts`. TS unit tests.
+
+> **Status: implemented (awaiting review).**
+>
+> - `Engine.close()` stops in-flight work and resolves once the native engine is closed and every in-flight request has settled. A request stopped by a signal rejects with `AbortError` (with `chat()`'s partial result); one stopped by `close()` rejects with a `LlamaCppError` of type `unavailable_error`, as does a load stopped by `close()`.
+> - Unit tests cover the SSE parser, chunk accumulation, error mapping, option mapping, and `Engine` against a fake native engine; `test/native/api.test.ts` runs the public API against a real model.
 
 ### Phase 4 — Feature coverage
 

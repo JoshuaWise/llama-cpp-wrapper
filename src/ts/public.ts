@@ -1,0 +1,10 @@
+// The error classes and types of the public API, re-exported by every entry point.
+export {
+	AbortError,
+	ContextSizeExceededError,
+	LlamaCppError,
+	NoGpuError,
+} from './errors';
+export type { Engine, RequestOptions } from './engine';
+export type { EngineOptions } from './options';
+export type * from './types';

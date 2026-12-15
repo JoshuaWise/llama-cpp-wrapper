@@ -1,0 +1,80 @@
+// How an engine is configured: llama-server's command-line arguments, plus optional typed shorthands for common ones.
+// Each shorthand maps to exactly one llama.cpp flag and is passed through unvalidated (llama.cpp validates it); `args`
+// come last, so they win over the shorthands.
+export interface EngineOptions {
+	readonly args?: ReadonlyArray<string>;
+	// -m: the GGUF model file
+	readonly model?: string;
+	// -c: context size in tokens, shared by all slots (0: the model's training context)
+	readonly contextSize?: number;
+	// -ctk / -ctv: KV cache data types, e.g. "q8_0"
+	readonly cacheTypeK?: string;
+	readonly cacheTypeV?: string;
+	// --load-mode: how the weights are read (memory-mapped, locked in RAM, ...)
+	readonly loadMode?: 'auto' | 'none' | 'mmap' | 'mlock' | 'mmap+mlock' | 'dio';
+	// --mmproj: the multimodal projector file
+	readonly mmproj?: string;
+	// -np: number of slots (concurrent sequences)
+	readonly parallel?: number;
+	// --kv-unified / --no-kv-unified: one KV buffer shared by all slots
+	readonly kvUnified?: boolean;
+	// --embedding, --pooling: serve embeddings
+	readonly embedding?: boolean;
+	readonly pooling?: 'none' | 'mean' | 'cls' | 'last' | 'rank';
+	// --spec-type and --model-draft: speculative decoding, e.g. { type: 'draft-mtp' }
+	readonly speculative?: { readonly type: string; readonly draftModel?: string };
+	// --rope-scaling, --rope-scale, --yarn-orig-ctx
+	readonly ropeScaling?: {
+		readonly type: 'none' | 'linear' | 'yarn';
+		readonly factor?: number;
+		readonly originalContextSize?: number;
+	};
+	// --override-kv: GGUF metadata overrides, each "KEY=TYPE:VALUE"
+	readonly overrideKv?: ReadonlyArray<string>;
+	// --ctx-checkpoints, --checkpoint-min-step: context checkpoints for prefix reuse on hybrid and SWA models
+	readonly contextCheckpoints?: number;
+	readonly checkpointMinStep?: number;
+	// --reasoning-budget, --reasoning-budget-message: default thinking budget in tokens, and the message injected
+	// before the end-of-thinking tag when it runs out
+	readonly reasoningBudget?: number;
+	readonly reasoningBudgetMessage?: string;
+	// --chat-template-kwargs: default extra variables for the chat template
+	readonly chatTemplateKwargs?: { readonly [key: string]: unknown };
+}
+
+// The llama-server arguments for an engine's options.
+export function engineArgs(options: EngineOptions): string[] {
+	const args: string[] = [];
+	const flag = (name: string, value: string | number | undefined) => {
+		if (value !== undefined) args.push(name, String(value));
+	};
+	flag('-m', options.model);
+	flag('-c', options.contextSize);
+	flag('-ctk', options.cacheTypeK);
+	flag('-ctv', options.cacheTypeV);
+	flag('--load-mode', options.loadMode);
+	flag('--mmproj', options.mmproj);
+	flag('-np', options.parallel);
+	if (options.kvUnified !== undefined)
+		args.push(options.kvUnified ? '--kv-unified' : '--no-kv-unified');
+	if (options.embedding) args.push('--embedding');
+	flag('--pooling', options.pooling);
+	if (options.speculative) {
+		flag('--spec-type', options.speculative.type);
+		flag('--model-draft', options.speculative.draftModel);
+	}
+	if (options.ropeScaling) {
+		flag('--rope-scaling', options.ropeScaling.type);
+		flag('--rope-scale', options.ropeScaling.factor);
+		flag('--yarn-orig-ctx', options.ropeScaling.originalContextSize);
+	}
+	if (options.overrideKv?.length) flag('--override-kv', options.overrideKv.join(','));
+	flag('--ctx-checkpoints', options.contextCheckpoints);
+	flag('--checkpoint-min-step', options.checkpointMinStep);
+	flag('--reasoning-budget', options.reasoningBudget);
+	flag('--reasoning-budget-message', options.reasoningBudgetMessage);
+	if (options.chatTemplateKwargs)
+		flag('--chat-template-kwargs', JSON.stringify(options.chatTemplateKwargs));
+	args.push(...(options.args ?? []));
+	return args;
+}
