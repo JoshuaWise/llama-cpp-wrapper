@@ -270,6 +270,14 @@ describe('engine load', () => {
 		expect(error.message).toContain('no-such-model.gguf');
 	});
 
+	it('rejects idle sleep, which an engine can hang closing from', async () => {
+		expect(
+			await loadError([...storiesArgs, '--sleep-idle-seconds', '1'])
+		).toMatchObject({
+			type: 'invalid_request_error',
+		});
+	});
+
 	it('rejects downloads', async () => {
 		expect(await loadError(['-hf', 'ggml-org/models', ...quiet])).toMatchObject({
 			type: 'invalid_request_error',
@@ -529,25 +537,6 @@ describe('process integration', () => {
 			status: 0,
 		});
 		expect(JSON.parse(child.last)).toEqual({ ok: true });
-	});
-
-	it('reloads after idle sleep even after a late cancelLoad()', () => {
-		// cancelLoad() after the load finished must not make the reload after sleeping fail (which aborts the process)
-		const script = `
-			const engine = new addon.Engine();
-			await engine.load([...${JSON.stringify(storiesArgs)}, '--sleep-idle-seconds', '1']);
-			engine.cancelLoad();
-			await new Promise((r) => setTimeout(r, 2500));
-			const response = await engine.request('chat_completions', ${JSON.stringify(chatBody('Hi', 2, false))}).promise;
-			await engine.close();
-			console.log(JSON.stringify({ status: response.status }));
-		`;
-		const child = inChild(script);
-		expect({ signal: child.signal, status: child.status }).toEqual({
-			signal: null,
-			status: 0,
-		});
-		expect(JSON.parse(child.last)).toEqual({ status: 200 });
 	});
 
 	it('exits cleanly with engines still loaded and requests in flight', () => {

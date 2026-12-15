@@ -1,0 +1,18 @@
+diff --git a/common/chat.cpp b/common/chat.cpp
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -38,7 +38,13 @@
+ 
+ static std::string format_time(const std::chrono::system_clock::time_point & now, const std::string & format) {
+     auto               time       = std::chrono::system_clock::to_time_t(now);
+-    auto               local_time = *std::localtime(&time);
++    std::tm            local_time = {};
++    // std::localtime returns a shared static buffer: templates can be applied from several threads at once
++#ifdef _WIN32
++    localtime_s(&local_time, &time);
++#else
++    localtime_r(&time, &local_time);
++#endif
+     std::ostringstream ss;
+     ss << std::put_time(&local_time, format.c_str());
+     auto res = ss.str();

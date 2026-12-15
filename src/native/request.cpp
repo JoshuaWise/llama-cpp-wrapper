@@ -33,6 +33,10 @@ route_response run_route(server_routes & routes, route_handler handler, const st
 
     route_response response{res->status, ""};
     try {
+        // a stopped non-streamed handler returns an empty response; a stopped stream just ends
+        if (!res->is_stream() && res->data.empty() && should_stop()) {
+            response.stopped_early = true;
+        }
         if (res->is_stream()) {
             std::string chunk;
             bool more = true;
@@ -43,6 +47,7 @@ route_response run_route(server_routes & routes, route_handler handler, const st
                     on_chunk(std::move(chunk));
                 }
             }
+            response.stopped_early = should_stop();
         } else {
             response.body = std::move(res->data);
         }

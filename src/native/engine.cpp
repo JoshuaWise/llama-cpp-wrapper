@@ -553,12 +553,20 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
                                     request->stop = true;
                                 }
                             });
-                        if (request->stop) {
+                        if (response.stopped_early) {
                             response = stopped_response(*request);
                         }
                         post_event(tsfn, std::make_unique<request_event>(request_event{true, "", std::move(response)}));
                     } catch (const std::exception & e) {
+                        // settle the promise even so (this can only be an allocation failure)
                         LOG_ERR("llama-cpp-wrapper: request failed: %s\n", e.what());
+                        try {
+                            route_response error{
+                                500, R"({"error":{"code":500,"message":"internal error","type":"server_error"}})"};
+                            post_event(tsfn, std::make_unique<request_event>(request_event{true, "", error}));
+                        } catch (const std::exception &) {
+                            // nothing left to report with
+                        }
                     }
                     tsfn.Release();
                     request->done = true;

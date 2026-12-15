@@ -174,7 +174,7 @@ The package never runs inference on the CPU. That's enforced in three places, al
 2. **Everything is offloaded.** The addon appends `-ngl all` (and `-ngld all` for a draft model) after the caller's arguments, so it always wins. It rejects the configurations whose only purpose is placing work on the CPU: `-ngl`/`--gpu-layers` and `-ngld` with any value other than `all`, `--cpu-moe`/`--n-cpu-moe` and their draft variants, `--override-tensor` (and the draft variant) with a CPU buffer type, `--device none` or a CPU device, `--no-kv-offload`, `--no-mmproj-offload`, and `--no-op-offload`. These checks run on the parsed `common_params`, not on argv, so environment variables and `config.ini` can't bypass them.
 3. **The model must fit.** With full offload forced, a model plus context that doesn't fit in GPU memory fails to load with llama.cpp's own allocation error, wrapped in a `LlamaCppError` that names the model and the requested context size. `--fit` can still shrink the arguments the caller left unset (such as the context size), but it can never move layers to the CPU, because the layer count is always set.
 
-The CPU backend library itself still ships and loads, because llama.cpp requires it for host buffers and host-side work (sampling, multimodal preprocessing). Only model computation is guaranteed to stay on the GPU.
+The CPU backend library itself still ships and loads, because llama.cpp requires it for host buffers and host-side work (sampling, multimodal preprocessing). These checks keep weights, KV cache, and the projector on the GPU; an individual operation that the GPU backend doesn't implement (e.g. flash attention with a KV cache type it can't handle) is still scheduled on the CPU by ggml, as in `llama-server`.
 
 ### Engine (`engine.cpp`)
 
@@ -182,7 +182,7 @@ The CPU backend library itself still ships and loads, because llama.cpp requires
 - `Engine.close()`: marks the engine closing (new requests fail), sets every in-flight request's stop flag, calls `server_context::terminate()` (which unblocks the loop and errors waiting readers), joins request threads and the loop thread, then destroys routes and context, freeing model, contexts, KV cache, checkpoints, and the mtmd context. Runs on its own thread; resolves when memory has been returned. Idempotent.
 - Multiple engines per process are independent: each owns its model, loop thread, and slots. GPU contention between them is the caller's concern.
 - An `Engine` that's garbage-collected without `close()` is closed on a background thread by its finalizer; the env cleanup hook closes and joins any remaining engines before process teardown, so llama.cpp is never torn down by static destructors mid-decode.
-- The server's own idle "sleep" mode (`--sleep-idle-seconds`) stays disabled by default; callers unload by closing the engine.
+- The server's own idle "sleep" mode (`--sleep-idle-seconds`) is rejected: callers unload by closing the engine. (Closing during a wake-up can hang in llama.cpp's sleep wait, and a failed reload after sleeping aborts the process.)
 
 ### Requests (`request.cpp`, `routes.cpp`)
 
@@ -309,7 +309,8 @@ The published package is one npm package containing compiled JS, type declaratio
 3. Sub-second polling in `server_response_reader` (50 ms instead of 1 s), so a cancelled request releases its slot within one micro-batch during prompt processing. All callers move to a `std::chrono::milliseconds` timeout.
 4. Argument parsing loads backends from the default search paths (the executable's directory and the current directory) only if none are loaded yet, as `llama_backend_init()` already does. Without it, `--device`, `--override-tensor`, and `--rpc` would load whatever `libggml-*` files happen to be in the host process's working directory next to the addon's own.
 5. `server_context::load_model` chains the caller's `load_progress_callback` (it used to replace it), so a load can be cancelled.
-6. `--fit` demotes llama.cpp's logs through a thread-local scope in `common_log_default_callback` instead of temporarily swapping the process-global logger, which crashed when two models were loading at once.
+6. `--fit` demotes llama.cpp's logs through a thread-local scope in `common_log_default_callback` instead of temporarily swapping the process-global logger, which crashed when two models were loading at once. (An embedder with its own logger then sees fit's logs undemoted; llama.cpp's own tools all use the default callback.)
+7. Chat-template date formatting uses `localtime_r`/`localtime_s` instead of `std::localtime`, whose shared buffer is raced on when templates are applied on several threads (found with TSan).
 
 Anything else Phase 0 uncovers (e.g. process-global state in `server-context` that breaks multiple engines per process) gets the same treatment: patch upstream, carry it temporarily, delete it when upstream lands.
 

@@ -42,6 +42,11 @@ std::optional<args_error> parse_engine_args(const std::vector<std::string> & arg
     if (params.model.path.empty()) {
         return args_error{"a model is required (-m)", false};
     }
+    if (params.sleep_idle_seconds >= 0) {
+        // an engine is unloaded by closing it; llama.cpp's idle sleep can't be closed reliably mid-wake, and aborts
+        // the process if reloading the model fails
+        return args_error{"--sleep-idle-seconds isn't supported; close the engine to free its memory", false};
+    }
     if (auto reason = enforce_gpu_placement(params)) {
         return args_error{*reason, true};
     }
