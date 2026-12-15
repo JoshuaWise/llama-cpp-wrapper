@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform: darwin-arm64
+          - os: ubuntu-24.04
+            platform: linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # Vulkan headers and shader compiler for the build; Mesa's software Vulkan device (lavapipe) for the tests
+          sudo apt-get install -y cmake ninja-build libvulkan-dev glslc mesa-vulkan-drivers
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: brew install ninja
+
+      - run: npm ci
+
+      - run: npm run build:native
+
+      - name: Test
+        env:
+          # the runners have no GPU: select the software Vulkan device explicitly
+          GGML_VK_VISIBLE_DEVICES: ${{ runner.os == 'Linux' && '0' || '' }}
+        run: npm test -- --runInBand
+
+      - name: Check formatting
+        run: npx prettier --check "src/ts/**" "test/**" "scripts/**"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prebuilds-${{ matrix.platform }}
+          path: prebuilds/${{ matrix.platform }}

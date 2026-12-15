@@ -9,20 +9,49 @@
         "url": "git://github.com/JoshuaWise/llama-cpp-wrapper.git"
     },
     "type": "commonjs",
+    "main": "dist/index.js",
+    "types": "dist/index.d.ts",
+    "exports": {
+        ".": {
+            "types": "./dist/index.d.ts",
+            "default": "./dist/index.js"
+        },
+        "./darwin-arm64": {
+            "types": "./dist/darwin-arm64.d.ts",
+            "default": "./dist/darwin-arm64.js"
+        },
+        "./linux-x64": {
+            "types": "./dist/linux-x64.d.ts",
+            "default": "./dist/linux-x64.js"
+        },
+        "./linux-arm64": {
+            "types": "./dist/linux-arm64.d.ts",
+            "default": "./dist/linux-arm64.js"
+        },
+        "./package.json": "./package.json"
+    },
+    "files": [
+        "dist/**",
+        "prebuilds/**",
+        "THIRD_PARTY_LICENSES"
+    ],
     "scripts": {
         "prepare": "tsc",
         "watch": "tsc --watch",
-        "prettier": "prettier --write src/** test/**",
+        "build:native": "node scripts/build-native.mjs",
+        "prettier": "prettier --write src/ts/** test/** scripts/**",
+        "clang-format": "clang-format -i src/native/*.cpp src/native/*.h",
+        "pretest": "tsc",
         "test": "jest",
-        "clean": "rm -rf node_modules dist"
+        "clean": "rm -rf node_modules dist build"
     },
-    "dependencies": {
-        "node-addon-api": "^8.9.2"
-    },
+    "dependencies": {},
     "devDependencies": {
         "@types/jest": "^30.0.0",
         "@types/node": "^25.3.5",
+        "cmake-js": "8.0.0",
         "jest": "^30.2.0",
+        "node-addon-api": "8.9.2",
         "prettier": "^3.8.1",
         "ts-jest": "^29.4.6",
         "typescript": "^5.9.3"
@@ -40,7 +69,14 @@
     ],
     "jest": {
         "preset": "ts-jest",
-        "testEnvironment": "node"
+        "testEnvironment": "node",
+        "roots": [
+            "<rootDir>/test"
+        ],
+        "testPathIgnorePatterns": [
+            "/node_modules/",
+            "/test/acceptance/"
+        ]
     },
     "license": "MIT"
 }

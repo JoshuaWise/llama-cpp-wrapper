@@ -14,3 +14,7 @@ node_modules/
 .local/
 AGENTS.md
 .claude/settings.local.json
+/prebuilds
+/build
+/test/models
+/node_modules

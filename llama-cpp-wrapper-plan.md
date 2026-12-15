@@ -376,6 +376,14 @@ Exit: a written note of results, the list of required upstream patches, and eith
 - Repository, submodule pinned to a release tag, `patches/` with the args patch, `CMakeLists.txt`, `scripts/build-native.mjs` (cmake-js) staging into `prebuilds/<platform>/`, TS compile to CommonJS, the `package.json` described in "Published package" (`exports`, `files`, `engines`), lint/format, and CI building macOS arm64 and Linux x64 on Node 24.
 - The addon exports only `llamaCppBuild` and a no-op `ping()`; backend loading via `dladdr` works from a copied directory.
 
+> **Status: implemented (awaiting review).**
+>
+> - `ping()` loads the backends and returns the registered backend names, which the tests use to check backend loading (including from a copied directory, where `/proc/self/maps` confirms every llama.cpp library came from the copy).
+> - Verified on linux-arm64 (Vulkan + all arm64 CPU variants): every staged binary has an rpath of `$ORIGIN` only and needs only system libraries (and `libvulkan.so.1` for the Vulkan backend). `libggml-vulkan.so` is 13 MB and the whole linux-arm64 directory 38 MB.
+> - The macOS build and the CI workflow couldn't be run in this environment; whether GitHub's macOS runners expose a usable Metal device is still to be confirmed on the first CI run.
+> - The Vulkan backend builds shaderc as a nested CMake build; `build-native.mjs` caps its parallelism (`CMAKE_BUILD_PARALLEL_LEVEL`) and the outer job count by available memory, since compiling llama.cpp needs ~1.5 GB per job.
+> - `scripts/fetch-test-models.mjs` downloads the tiny test models, pinned by revision and SHA-256.
+
 ### Phase 2 — Native bridge
 
 - `backend.cpp`, `args.cpp` (with denylist), `gpu.cpp` (GPU-only enforcement), `engine.cpp` (load with progress-callback cancellation, loop thread, close, finalizer, env cleanup hook), `request.cpp` + `routes.cpp` (threaded requests, TSFN streaming, cancel flag).

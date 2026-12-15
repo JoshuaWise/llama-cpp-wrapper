@@ -1,0 +1,65 @@
+cmake_minimum_required(VERSION 3.21)
+project(llama-cpp-wrapper C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+# Every binary (the addon, llama.cpp's shared libraries, and the dynamically loaded backends) is written to one
+# directory and finds its siblings relative to itself, so the directory can be copied anywhere.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
+if (APPLE)
+    set(CMAKE_INSTALL_RPATH "@loader_path")
+    set(CMAKE_INSTALL_NAME_DIR "@rpath")
+else()
+    set(CMAKE_INSTALL_RPATH "$ORIGIN")
+endif()
+
+# llama.cpp: build only the libraries the addon needs (the server engine, mtmd, and their dependencies).
+set(BUILD_SHARED_LIBS        ON  CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_COMMON       ON  CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TOOLS        ON  CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_SERVER       ON  CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TESTS        OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_EXAMPLES     OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_APP          OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_UI           OFF CACHE BOOL "" FORCE)
+set(LLAMA_USE_PREBUILT_UI    OFF CACHE BOOL "" FORCE)
+set(LLAMA_CONNECT            OFF CACHE BOOL "" FORCE)
+set(LLAMA_OPENSSL            OFF CACHE BOOL "" FORCE)
+set(LLAMA_TOOLS_INSTALL      OFF CACHE BOOL "" FORCE)
+set(GGML_BACKEND_DL          ON  CACHE BOOL "" FORCE)
+set(GGML_NATIVE              OFF CACHE BOOL "" FORCE)
+set(GGML_CPU_ALL_VARIANTS    ON  CACHE BOOL "" FORCE)
+set(GGML_OPENMP              OFF CACHE BOOL "" FORCE)
+set(MTMD_VIDEO               ON  CACHE BOOL "" FORCE)
+if (APPLE)
+    set(GGML_METAL                ON CACHE BOOL "" FORCE)
+    set(GGML_METAL_EMBED_LIBRARY  ON CACHE BOOL "" FORCE)
+    set(GGML_BLAS                 OFF CACHE BOOL "" FORCE)
+else()
+    set(GGML_VULKAN               ON CACHE BOOL "" FORCE)
+endif()
+
+add_subdirectory(deps/llama.cpp EXCLUDE_FROM_ALL)
+
+file(GLOB ADDON_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/native/*.cpp)
+add_library(llama-cpp-wrapper SHARED ${ADDON_SOURCES} ${CMAKE_JS_SRC})
+set_target_properties(llama-cpp-wrapper PROPERTIES
+    PREFIX ""
+    SUFFIX ".node"
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+target_include_directories(llama-cpp-wrapper PRIVATE
+    ${CMAKE_JS_INC}
+    ${CMAKE_SOURCE_DIR}/node_modules/node-addon-api
+    ${CMAKE_SOURCE_DIR}/deps/llama.cpp/tools/server
+    ${CMAKE_SOURCE_DIR}/deps/llama.cpp/tools/mtmd
+    ${CMAKE_SOURCE_DIR}/deps/llama.cpp)
+target_compile_definitions(llama-cpp-wrapper PRIVATE NAPI_VERSION=10 NAPI_CPP_EXCEPTIONS NODE_ADDON_API_DISABLE_DEPRECATED)
+target_link_libraries(llama-cpp-wrapper PRIVATE server-context ${CMAKE_JS_LIB})
+if (APPLE)
+    target_link_options(llama-cpp-wrapper PRIVATE -undefined dynamic_lookup)
+endif()
