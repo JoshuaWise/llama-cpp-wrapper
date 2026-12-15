@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 
 const usage =
@@ -14,8 +15,12 @@ const SANITIZERS = {
 			process.platform === 'darwin'
 				? 'libclang_rt.asan_osx_dynamic.dylib'
 				: 'libasan.so',
-		// Node doesn't free everything at exit
-		env: { ASAN_OPTIONS: 'detect_leaks=0:abort_on_error=1' },
+		// Node doesn't free everything at exit. The quarantine of freed memory is kept small: model buffers are hundreds
+		// of megabytes (with a software Vulkan driver, the GPU buffers too), and the default quarantine would hold the
+		// previous engine's on top of the next one's.
+		env: {
+			ASAN_OPTIONS: `detect_leaks=0:abort_on_error=1:quarantine_size_mb=32:malloc_context_size=10`,
+		},
 	},
 	thread: {
 		library:
@@ -28,7 +33,9 @@ const SANITIZERS = {
 	},
 	undefined: {
 		library: null,
-		env: { UBSAN_OPTIONS: 'print_stacktrace=1:halt_on_error=1' },
+		env: {
+			UBSAN_OPTIONS: `suppressions=${path.resolve('test/ubsan.supp')}:print_stacktrace=1:halt_on_error=1`,
+		},
 	},
 };
 
@@ -46,6 +53,8 @@ function run(command, args, extraEnv = {}) {
 		env: { ...process.env, ...extraEnv },
 	});
 	if (result.error) throw result.error;
+	if (result.signal)
+		console.error(`test-sanitized: ${command} was killed by ${result.signal}`);
 	return result.status ?? 1;
 }
 
@@ -63,23 +72,53 @@ function runtimePath(name) {
 	return file;
 }
 
+// The libraries staged for this platform, addon included.
+function stagedLibraries() {
+	const dir = path.resolve('prebuilds', `${process.platform}-${process.arch}`);
+	return fs
+		.readdirSync(dir)
+		.filter((name) => /\.(so(\.\d+)*|node)$/.test(name))
+		.map((name) => path.join(dir, name));
+}
+
 const buildScript = path.resolve('scripts/build-native.mjs');
-let status = run(process.execPath, [buildScript, `--sanitize=${sanitizer}`]);
+// the release build is restored the way it was: with llama-server for the parity tests, if it had it
+const hadServer = fs.existsSync(
+	path.resolve('build', `${process.platform}-${process.arch}`, 'bin', 'llama-server')
+);
+// One CPU backend instead of every CPU variant: inference runs on the GPU, and GCC crashes compiling some variants
+// with UBSan
+let status = run(process.execPath, [
+	buildScript,
+	`--sanitize=${sanitizer}`,
+	'-DGGML_CPU_ALL_VARIANTS=OFF',
+]);
 if (status === 0) {
 	try {
-		const preload = library ? runtimePath(library) : null;
-		const preloadEnv = preload
-			? {
-					[process.platform === 'darwin'
-						? 'DYLD_INSERT_LIBRARIES'
-						: 'LD_PRELOAD']: preload,
-				}
-			: {};
+		const runtime = library ? runtimePath(library) : null;
+		// GCC's runtimes symbolize with libbacktrace, which only sees the libraries loaded before its first use (Node's
+		// own startup triggers that), so Jest's process loads the staged libraries up front. Its child processes get
+		// the runtime alone: preloaded libraries would stand in for the ones a test loads from elsewhere.
+		const preloadEnv = !runtime
+			? {}
+			: process.platform === 'darwin'
+				? { DYLD_INSERT_LIBRARIES: runtime }
+				: { LD_PRELOAD: [runtime, ...stagedLibraries()].join(':') };
+		const childPreload =
+			runtime && process.platform !== 'darwin'
+				? [
+						'--import',
+						`data:text/javascript,process.env.LD_PRELOAD=${encodeURIComponent(JSON.stringify(runtime))}`,
+					]
+				: [];
 		const args = jestArgs.length
 			? jestArgs
 			: [
 					'--testPathIgnorePatterns',
 					'/node_modules/',
+					// compares with an uninstrumented llama-server, and a second model doesn't fit beside a sanitizer's
+					// memory overhead on small machines
+					'/test/native/parity',
 					'--',
 					'test/native',
 					'test/stress',
@@ -87,7 +126,12 @@ if (status === 0) {
 		// Jest's own entry point, not a shell wrapper, so that only Node runs with the runtime preloaded
 		status = run(
 			process.execPath,
-			[path.resolve('node_modules/jest/bin/jest.js'), '--runInBand', ...args],
+			[
+				...childPreload,
+				path.resolve('node_modules/jest/bin/jest.js'),
+				'--runInBand',
+				...args,
+			],
 			{
 				...env,
 				...preloadEnv,
@@ -95,7 +139,10 @@ if (status === 0) {
 		);
 	} finally {
 		console.log('test-sanitized: restoring the release build');
-		const restored = run(process.execPath, [buildScript]);
+		const restored = run(process.execPath, [
+			buildScript,
+			...(hadServer ? ['--server'] : []),
+		]);
 		if (restored !== 0) status = restored;
 	}
 }

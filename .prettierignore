@@ -2,3 +2,4 @@
 dist/
 test/fixtures/
 test/tsan.supp
+test/ubsan.supp

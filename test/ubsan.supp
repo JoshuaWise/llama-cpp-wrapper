@@ -1,0 +1,5 @@
+# Node is built without RTTI but exports its instantiations of standard library templates. Where the addon makes the
+# same instantiation (e.g. std::make_shared<std::string>), the dynamic linker binds it to Node's vtable, which has no
+# type info for the vptr check to read. An unreadable vptr can't be matched by type name (vptr_check), only by the
+# location of the check (vptr).
+vptr:bits/shared_ptr_base.h

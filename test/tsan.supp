@@ -6,6 +6,16 @@ race:v8::base::
 race:cppgc::internal::
 race:node::
 race:uv_
+race:absl::
+
+# ffmpeg and ffprobe, which mtmd runs to decode video, inherit the preloaded runtime without being instrumented, so
+# TSan sees their threads' synchronization only partly
+race:libavcodec.so
+race:libavutil.so
+race:libavformat.so
+race:libavfilter.so
+race:libswscale.so
+race:libswresample.so
 
 # Benign races inside llama.cpp, reviewed and left upstream:
 # - every server_context constructor sets mtmd's process-wide logger to the same callback
