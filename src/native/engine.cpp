@@ -2,6 +2,7 @@
 
 #include "args.h"
 #include "backend.h"
+#include "build-info.h"
 #include "gpu.h"
 #include "request.h"
 #include "routes.h"
@@ -153,10 +154,13 @@ std::variant<std::string, engine_error> engine_core::load(const std::vector<std:
     routes->update_meta(*ctx);
     std::string meta = meta_json(ctx->get_meta(), params);
 
+    // a model aborted now is freed after the lock is released (in reverse order of declaration), which can take long
+    std::unique_ptr<server_context> aborted_ctx;
+    std::unique_ptr<server_routes> aborted_routes;
     std::lock_guard<std::mutex> lock(mutex);
     if (load_abort) {
-        routes.reset();
-        ctx.reset();
+        aborted_routes = std::move(routes);
+        aborted_ctx = std::move(ctx);
         return load_aborted;
     }
     loop_thread = std::thread([this] {
@@ -615,6 +619,8 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
                     ++it;
                 }
             }
+            // room to publish the request once its thread runs, which must not fail then
+            requests.reserve(requests.size() + 1);
             try {
                 request->thread = std::thread([core = core.get(), request, tsfn, handler,
                                                body = std::move(body)]() mutable {
@@ -627,7 +633,6 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
                                     request->stop = true;
                                 }
                             });
-                        // closing ends a stream with an error event rather than early, so it counts regardless
                         if (response.stopped_early) {
                             response = stopped_response(*request);
                         }
@@ -704,7 +709,9 @@ struct exit_hooks {
  */
 void install_exit_hooks(Napi::Env env, const std::shared_ptr<env_data> & data) {
     Napi::Object process = env.Global().Get("process").As<Napi::Object>();
-    Napi::Symbol key = Napi::Symbol::For(env, "llama-cpp-wrapper.exit");
+    // versioned, so that another build of this addon loaded alongside never reads this build's exit_hooks
+    Napi::Symbol key = Napi::Symbol::For(env, "llama-cpp-wrapper.exit.1 b" + std::to_string(llama_build_number()) +
+                                                  " (" + llama_commit() + ")");
     Napi::Value existing = process.Get(key);
     exit_hooks * hooks;
     if (existing.IsExternal()) {

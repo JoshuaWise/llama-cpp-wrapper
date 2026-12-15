@@ -754,6 +754,17 @@ describe('process integration', () => {
 		});
 	});
 
+	it('keys its exit hooks by build, so another build of the addon never shares them', () => {
+		const script = `
+			const keys = Object.getOwnPropertySymbols(process).map((s) => s.description);
+			console.log(JSON.stringify({ keys: keys.filter((k) => k.startsWith('llama-cpp-wrapper.exit')) }));
+		`;
+		const child = inChild(script);
+		const { keys } = JSON.parse(child.last);
+		expect(keys).toHaveLength(1);
+		expect(keys[0]).toContain(native().llamaCppBuild);
+	});
+
 	it('installs one set of exit hooks however often the addon is loaded', () => {
 		const script = `
 			for (let i = 0; i < 12; i++) {
