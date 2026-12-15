@@ -156,7 +156,11 @@ describe('native addon', () => {
 			const result = spawnSync(process.execPath, ['-e', script], {
 				encoding: 'utf8',
 			});
-			expect(result.status).toBe(0);
+			if (result.status !== 0) {
+				throw new Error(
+					`run ${i} failed (${result.signal ?? result.status}): ${result.stderr}`
+				);
+			}
 			const lines = result.stdout.trim().split('\n');
 			const report: { backends: string[]; libs: string[] } = JSON.parse(
 				lines[lines.length - 1]
@@ -167,6 +171,47 @@ describe('native addon', () => {
 					fs.realpathSync(prebuildDir)
 				);
 			}
+		}
+	});
+
+	it('fails to load backends rather than searching the working directory', () => {
+		// the addon and its core libraries without any backend, run from a directory full of backends
+		const lonely = fs.mkdtempSync(
+			path.join(os.tmpdir(), 'llama-cpp-wrapper-nobackends-')
+		);
+		try {
+			for (const name of fs.readdirSync(prebuildDir)) {
+				if (!name.startsWith('libggml-') || name.startsWith('libggml-base')) {
+					fs.copyFileSync(
+						path.join(prebuildDir, name),
+						path.join(lonely, name)
+					);
+				}
+			}
+			const script = `
+				const m = { exports: {} };
+				process.dlopen(m, ${JSON.stringify(path.join(lonely, 'llama-cpp-wrapper.node'))});
+				const errors = [];
+				for (let i = 0; i < 2; i++) {
+					try { m.exports.ping(); errors.push(null); } catch (err) { errors.push(err.message); }
+				}
+				const backends = process.report.getReport().sharedObjects.filter((p) => /libggml-(cpu|vulkan|metal)/.test(p));
+				console.log(JSON.stringify({ errors, backends }));
+			`;
+			const result = spawnSync(process.execPath, ['-e', script], {
+				encoding: 'utf8',
+				cwd: prebuildDir,
+			});
+			const lines = result.stdout.trim().split('\n');
+			const report: { errors: (string | null)[]; backends: string[] } = JSON.parse(
+				lines[lines.length - 1]
+			);
+			expect(report.errors).toHaveLength(2);
+			for (const error of report.errors)
+				expect(error).toContain('no ggml backend could be loaded');
+			expect(report.backends).toEqual([]);
+		} finally {
+			fs.rmSync(lonely, { recursive: true, force: true });
 		}
 	});
 

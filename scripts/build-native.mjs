@@ -11,7 +11,8 @@ const platform = `${process.platform}-${process.arch}`;
 const stageDir = path.join(root, 'prebuilds', platform);
 
 const USAGE =
-	'usage: build-native.mjs [--cuda] [--debug] [--sanitize=address|thread|undefined] [-- -DOPTION=value ...]';
+	'usage: build-native.mjs [--cuda] [--debug] [--sanitize=address|thread|undefined] [--server] [--unpinned]\n'
+	+ '                        [--dry-run] [-- -DOPTION=value ...]';
 const SANITIZERS = ['address', 'thread', 'undefined'];
 
 // CMake options this script or CMakeLists.txt controls; passing them through would be silently overridden.
@@ -55,15 +56,11 @@ function parseArgs(argv) {
 	const flags = argv.slice(0, separator === -1 ? undefined : separator);
 	if (flags.filter((f) => f.startsWith('--sanitize=')).length > 1)
 		fail('only one --sanitize option can be given');
-	// cmake-js turns npm_config_cmake_<NAME> variables into CMake definitions too
-	for (const key of Object.keys(process.env)) {
-		const name = /^npm_config_cmake_(.+)$/i.exec(key)?.[1];
-		if (name && RESERVED_OPTIONS.has(name.toUpperCase())) {
-			fail(`${key} would override ${name}, which the build sets itself`);
-		}
-	}
 	const unknown = flags.filter(
-		(f) => !/^--(cuda|debug|sanitize=(address|thread|undefined))$/.test(f)
+		(f) =>
+			!/^--(cuda|debug|server|unpinned|dry-run|sanitize=(address|thread|undefined))$/.test(
+				f
+			)
 	);
 	if (unknown.length) fail(`unknown option(s): ${unknown.join(' ')}\n${USAGE}`);
 	const defines = {};
@@ -79,6 +76,9 @@ function parseArgs(argv) {
 	}
 	return {
 		cuda: flags.includes('--cuda'),
+		server: flags.includes('--server'),
+		unpinned: flags.includes('--unpinned'),
+		dryRun: flags.includes('--dry-run'),
 		debug: flags.includes('--debug'),
 		sanitize: flags
 			.find((f) => f.startsWith('--sanitize='))
@@ -124,9 +124,14 @@ function applyPatches() {
 	}
 }
 
-// The llama.cpp release the submodule must be at: package.json's llamaCppTag, checked against the submodule's HEAD.
+// The llama.cpp release the submodule must be at: package.json's llamaCppTag, checked against the submodule's HEAD
+// (unless --unpinned).
 // A shallow checkout has no history, so llama.cpp's own git-based build number would be wrong; it's passed explicitly.
-function llamaBuild() {
+function llamaBuild(unpinned) {
+	if (unpinned) {
+		// any commit (e.g. upstream master): there's no release number to report
+		return { number: '0', commit: git('rev-parse', '--short=7', 'HEAD') };
+	}
 	const tag = JSON.parse(
 		fs.readFileSync(path.join(root, 'package.json'), 'utf8')
 	).llamaCppTag;
@@ -170,8 +175,8 @@ function jobCount() {
 	return Math.min(os.availableParallelism(), byMemory);
 }
 
-// Configures (always, so every option takes effect) and builds into a directory specific to the configuration.
-function configureAndBuild(options, buildDir, build) {
+// The CMake definitions of a build. Pass-through options come last.
+function cmakeDefines(options, build) {
 	const defines = {
 		CMAKE_BUILD_TYPE: options.debug ? 'Debug' : 'Release',
 		LLAMA_BUILD_NUMBER: build.number,
@@ -189,25 +194,79 @@ function configureAndBuild(options, buildDir, build) {
 		...options.defines,
 	};
 	if (process.platform === 'darwin') defines.CMAKE_OSX_DEPLOYMENT_TARGET ??= '13.3';
+	return defines;
+}
 
+function cmakeJsArgs(command, buildDir, options, defines) {
+	const args = [
+		path.join(root, 'node_modules', 'cmake-js', 'bin', 'cmake-js'),
+		command,
+		'--out',
+		buildDir,
+	];
+	if (options.debug) args.push('--debug');
+	for (const [key, value] of Object.entries(defines)) args.push(`--CD${key}=${value}`);
+	return args;
+}
+
+// cmake-js also adds CMake definitions from npm configuration (npm_cmake_* variables, cmake_* keys in .npmrc files),
+// after this script's own. Fails if any of them would override a definition this script sets.
+function checkNoOverrides(buildDir, options, defines) {
+	const printed = execFileSync(
+		process.execPath,
+		cmakeJsArgs('print-configure', buildDir, options, defines),
+		{
+			cwd: root,
+			encoding: 'utf8',
+		}
+	);
+	const values = new Map();
+	for (const [, key, value] of printed.matchAll(
+		/'-D([A-Za-z_][A-Za-z0-9_]*)(?::[A-Z]+)?=([^']*)'/g
+	)) {
+		values.set(key, [...(values.get(key) ?? []), value]);
+	}
+	const expected = { ...defines, CMAKE_OSX_ARCHITECTURES: process.arch };
+	for (const [key, value] of Object.entries(expected)) {
+		const other = (values.get(key) ?? []).find(
+			(v) => v !== value && !(key === 'CMAKE_OSX_ARCHITECTURES' && v === '')
+		);
+		if (other !== undefined) {
+			fail(
+				`npm configuration (an npm_cmake_* variable or a cmake_* key in an .npmrc) sets ${key}=${other}`
+			);
+		}
+	}
+}
+
+// Configures (always, so every option takes effect) and builds into a directory specific to the configuration.
+function configureAndBuild(buildDir, options, defines) {
 	// the build directory's bin/ is recreated, so that only this build's outputs get staged
 	fs.rmSync(path.join(buildDir, 'bin'), { recursive: true, force: true });
-
-	const cmakeJs = path.join(root, 'node_modules', 'cmake-js', 'bin', 'cmake-js');
 	const jobs = jobCount();
-	const common = ['--out', buildDir];
-	if (options.debug) common.push('--debug');
-	const configureArgs = [cmakeJs, 'configure', ...common];
-	for (const [key, value] of Object.entries(defines))
-		configureArgs.push(`--CD${key}=${value}`);
 	// The Vulkan backend builds shaderc and its shader generator as nested CMake builds, which would otherwise each
 	// use every core on top of the outer build's jobs.
 	const env = {
 		...process.env,
 		CMAKE_BUILD_PARALLEL_LEVEL: String(Math.max(1, Math.floor(jobs / 2))),
 	};
-	run(process.execPath, configureArgs, env);
-	run(process.execPath, [cmakeJs, 'build', ...common, '--parallel', String(jobs)], env);
+	run(process.execPath, cmakeJsArgs('configure', buildDir, options, defines), env);
+	const build = [
+		path.join(root, 'node_modules', 'cmake-js', 'bin', 'cmake-js'),
+		'build',
+		'--out',
+		buildDir,
+	];
+	if (options.debug) build.push('--debug');
+	run(process.execPath, [...build, '--parallel', String(jobs)], env);
+	if (options.server) {
+		// llama-server from the same tree, for the parity tests; it's never staged
+		run(
+			process.execPath,
+			[...build, '--parallel', String(jobs), '--target', 'llama-server'],
+			env
+		);
+	}
 }
 
 // The install name (macOS) or SONAME (Linux) of a shared library, which is the name its dependents load it by. Backend
@@ -241,6 +300,7 @@ function stageInto(binDir, dir) {
 		staged.set(target, name);
 		const dest = path.join(dir, target);
 		fs.copyFileSync(file, dest);
+		fs.chmodSync(dest, 0o755);
 		if (process.platform === 'darwin') {
 			execFileSync('codesign', ['--force', '--sign', '-', dest], {
 				stdio: 'ignore',
@@ -294,10 +354,19 @@ const variant = [
 	definesKey,
 ].filter(Boolean);
 const buildDir = path.join(root, 'build', [platform, ...variant].join('-'));
-// checked before anything is patched, so a submodule at the wrong commit fails with the right message
-const build = llamaBuild();
+// everything is validated before anything is changed: a submodule at the wrong commit, npm configuration overriding
+// the build's options
+const build = llamaBuild(options.unpinned);
+const defines = cmakeDefines(options, build);
+checkNoOverrides(buildDir, options, defines);
+if (options.dryRun) {
+	console.log(
+		`would build ${path.relative(root, buildDir)} with ${JSON.stringify(defines)}`
+	);
+	process.exit(0);
+}
 // a failed build must not leave an older prebuild in place for the tests to pick up
 fs.rmSync(stageDir, { recursive: true, force: true });
 applyPatches();
-configureAndBuild(options, buildDir, build);
+configureAndBuild(buildDir, options, defines);
 stage(buildDir);

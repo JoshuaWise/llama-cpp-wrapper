@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.22.1)
 project(llama-cpp-wrapper C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -46,7 +46,10 @@ set(LLAMA_TOOLS_INSTALL      OFF CACHE BOOL "" FORCE)
 
 # Defaults for the published builds, which `npm run build:native -- -DOPTION=value` can override.
 set(GGML_NATIVE              OFF CACHE BOOL "")
-set(GGML_CPU_ALL_VARIANTS    ON  CACHE BOOL "")
+# every CPU variant, picked at runtime; ggml supports that on Linux and Apple only
+if (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(GGML_CPU_ALL_VARIANTS ON CACHE BOOL "")
+endif()
 set(GGML_OPENMP              OFF CACHE BOOL "")
 set(MTMD_VIDEO               ON  CACHE BOOL "")
 if (APPLE)

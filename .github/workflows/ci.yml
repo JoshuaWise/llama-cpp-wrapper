@@ -29,8 +29,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          # Vulkan headers and shader compiler for the build; Mesa's software Vulkan device (lavapipe) for the tests
-          sudo apt-get install -y cmake ninja-build libvulkan-dev glslc mesa-vulkan-drivers clang-format
+          # Vulkan headers and loader for the build (ggml builds its own shader compiler); Mesa's software Vulkan device
+          # (lavapipe) for the tests
+          sudo apt-get install -y cmake ninja-build libvulkan-dev mesa-vulkan-drivers clang-format
 
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
