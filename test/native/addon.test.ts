@@ -136,6 +136,62 @@ describe('native addon', () => {
 		}
 	});
 
+	it('loads its backends correctly while other threads load the addon', () => {
+		// worker threads initializing the module while the main thread loads the backends; repeated, since the race
+		// this guards against is intermittent
+		const file = path.join(prebuildDir, 'llama-cpp-wrapper.node');
+		const script = `
+			const { Worker } = require('node:worker_threads');
+			const load = ${JSON.stringify(`const m = { exports: {} }; process.dlopen(m, ${JSON.stringify(file)});`)};
+			const workers = Array.from({ length: 4 }, () => new Worker(load, { eval: true }));
+			const m = { exports: {} };
+			process.dlopen(m, ${JSON.stringify(file)});
+			const backends = m.exports.ping();
+			Promise.all(workers.map((w) => new Promise((r) => w.on('exit', r)))).then(() => {
+				const libs = process.report.getReport().sharedObjects.filter((p) => /libggml/.test(p));
+				console.log(JSON.stringify({ backends, libs }));
+			});
+		`;
+		for (let i = 0; i < 5; i++) {
+			const result = spawnSync(process.execPath, ['-e', script], {
+				encoding: 'utf8',
+			});
+			expect(result.status).toBe(0);
+			const lines = result.stdout.trim().split('\n');
+			const report: { backends: string[]; libs: string[] } = JSON.parse(
+				lines[lines.length - 1]
+			);
+			expect(report.backends).toEqual(expect.arrayContaining(['CPU', gpuBackend]));
+			for (const lib of report.libs) {
+				expect(fs.realpathSync(path.dirname(lib))).toBe(
+					fs.realpathSync(prebuildDir)
+				);
+			}
+		}
+	});
+
+	it('is readable by every user', () => {
+		expect(fs.statSync(prebuildDir).mode & 0o005).toBe(0o005);
+		for (const name of fs.readdirSync(prebuildDir)) {
+			expect(fs.statSync(path.join(prebuildDir, name)).mode & 0o004).toBe(0o004);
+		}
+	});
+
+	it('loads through each entry point of the package', () => {
+		// the package resolves itself through its exports map, as a dependent (or a bundler) would
+		for (const entry of ['llama-cpp-wrapper', `llama-cpp-wrapper/${platform}`]) {
+			const result = spawnSync(
+				process.execPath,
+				['-e', `console.log(require(${JSON.stringify(entry)}).llamaCppBuild)`],
+				{ encoding: 'utf8' }
+			);
+			expect({ entry, output: result.stdout.trim() }).toEqual({
+				entry,
+				output: llamaCppBuild,
+			});
+		}
+	});
+
 	it('stages only the addon and shared libraries', () => {
 		for (const name of fs.readdirSync(prebuildDir)) {
 			expect(

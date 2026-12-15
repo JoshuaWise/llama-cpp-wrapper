@@ -9,12 +9,14 @@
 #include <mutex>
 #include <stdexcept>
 
-// The directory containing this addon's own file (absolute, symlinks resolved), set once by backend_locate().
+// The directory containing this addon's own file (absolute, symlinks resolved). Written once per process, by the first
+// backend_locate(); every later read happens after that call returned.
 static std::string addon_dir;
+static std::once_flag addon_dir_once;
 
-void backend_locate() {
+static void find_addon_dir() {
     Dl_info info;
-    if (dladdr(reinterpret_cast<void *>(&backend_locate), &info) == 0 || info.dli_fname == nullptr) {
+    if (dladdr(reinterpret_cast<void *>(&find_addon_dir), &info) == 0 || info.dli_fname == nullptr) {
         throw std::runtime_error("cannot locate the llama-cpp-wrapper addon file");
     }
     char * resolved = realpath(info.dli_fname, nullptr);
@@ -26,10 +28,23 @@ void backend_locate() {
     addon_dir = path.substr(0, path.find_last_of('/'));
 }
 
+void backend_locate() {
+    std::call_once(addon_dir_once, find_addon_dir);
+}
+
+// Loads the backends from the addon's directory. Finding none at all is an error: llama.cpp would otherwise fall back
+// to searching the executable's and the current directory.
+static void load_backends() {
+    ggml_backend_load_all_from_path(addon_dir.c_str());
+    if (ggml_backend_reg_count() == 0) {
+        throw std::runtime_error("no ggml backend could be loaded from " + addon_dir);
+    }
+}
+
 void backend_init() {
     static std::once_flag once;
     std::call_once(once, [] {
-        ggml_backend_load_all_from_path(addon_dir.c_str());
+        load_backends();
         llama_backend_init();
         llama_numa_init(GGML_NUMA_STRATEGY_DISABLED);
     });

@@ -53,6 +53,15 @@ function fail(message) {
 function parseArgs(argv) {
 	const separator = argv.indexOf('--');
 	const flags = argv.slice(0, separator === -1 ? undefined : separator);
+	if (flags.filter((f) => f.startsWith('--sanitize=')).length > 1)
+		fail('only one --sanitize option can be given');
+	// cmake-js turns npm_config_cmake_<NAME> variables into CMake definitions too
+	for (const key of Object.keys(process.env)) {
+		const name = /^npm_config_cmake_(.+)$/i.exec(key)?.[1];
+		if (name && RESERVED_OPTIONS.has(name.toUpperCase())) {
+			fail(`${key} would override ${name}, which the build sets itself`);
+		}
+	}
 	const unknown = flags.filter(
 		(f) => !/^--(cuda|debug|sanitize=(address|thread|undefined))$/.test(f)
 	);
@@ -249,16 +258,20 @@ function stage(buildDir) {
 	const tmpDir = fs.mkdtempSync(
 		path.join(os.tmpdir(), `llama-cpp-wrapper-${platform}-`)
 	);
+	let error = null;
 	try {
+		// mkdtemp creates the directory private to its owner; the prebuild must be readable by anyone
+		fs.chmodSync(tmpDir, 0o755);
 		stageInto(path.join(buildDir, 'bin'), tmpDir);
 		fs.mkdirSync(path.dirname(stageDir), { recursive: true });
 		fs.cpSync(tmpDir, stageDir, { recursive: true });
 	} catch (err) {
+		error = err;
 		fs.rmSync(stageDir, { recursive: true, force: true });
-		fail(`staging failed: ${err.message}`);
 	} finally {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	}
+	if (error) fail(`staging failed: ${error.message}`);
 	console.log(
 		`staged ${fs.readdirSync(stageDir).length} files into ${path.relative(root, stageDir)}/`
 	);
