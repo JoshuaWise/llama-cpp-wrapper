@@ -238,24 +238,33 @@ describe('chat with Qwen3', () => {
 			dry_sequence_breakers: ['\n', ':'],
 			seed: 42,
 		};
-		const chat = await engine.chat({
-			messages: [{ role: 'user', content: 'Count from one to five.' }],
-			max_tokens: 20,
-			...settings,
-			...noThinking,
-		});
+		// with `verbose`, the final chunk echoes the settings the request was generated with (as 32-bit floats)
+		let verbose: unknown = null;
+		const chat = await engine.chat(
+			{
+				messages: [{ role: 'user', content: 'Count from one to five.' }],
+				max_tokens: 20,
+				verbose: true,
+				...settings,
+				...noThinking,
+			},
+			{ onChunk: (chunk) => (verbose = chunk.__verbose ?? verbose) }
+		);
 		expect(chat.usage?.completion_tokens).toBeGreaterThan(0);
-		// chat and raw completions share llama.cpp's parameter parsing; a completion echoes what it applied
 		const completion = await engine.complete({
 			prompt: 'One, two,',
 			n_predict: 4,
 			...settings,
 		});
-		// echoed back as 32-bit floats
-		const applied = completion.generation_settings ?? {};
-		for (const [key, value] of Object.entries(settings)) {
-			if (typeof value === 'number') expect(applied[key]).toBeCloseTo(value, 5);
-			else expect(applied[key]).toEqual(value);
+		for (const applied of [
+			Reflect.get(Object(verbose), 'generation_settings'),
+			completion.generation_settings,
+		]) {
+			for (const [key, value] of Object.entries(settings)) {
+				const echoed: unknown = Reflect.get(Object(applied), key);
+				if (typeof value === 'number') expect(echoed).toBeCloseTo(value, 5);
+				else expect(echoed).toEqual(value);
+			}
 		}
 	});
 
@@ -382,6 +391,7 @@ describe('embeddings (bge-small)', () => {
 			]);
 			expect(dot(fromTokens, cat)).toBeCloseTo(1, 3);
 			expect(truncated.length).toBe(cat.length);
+			expect(dot(truncated, fromTokens)).toBeLessThan(0.99);
 		} finally {
 			await engine.close();
 		}
@@ -520,12 +530,45 @@ describe('load options', () => {
 			args: quiet,
 		});
 		try {
+			// YaRN with factor 2 over the original 256 positions: the model's trained context is reported scaled
+			expect(engine.meta.trainContextSize).toBe(512);
 			const props: unknown = await engine.request('props', undefined);
 			expect(props).toMatchObject({ bos_token: '</s>', eos_token: '<s>' });
 			expect(engine.meta.contextSize).toBe(512);
 		} finally {
 			await engine.close();
 		}
+	});
+});
+
+describe('speculative decoding', () => {
+	it("accepts a draft model's tokens without changing greedy output", async () => {
+		// stories15M drafting for itself: every draft is accepted (MTP needs a larger model; see the acceptance suite)
+		const run = async (speculative: boolean) => {
+			const engine = await loadEngine({
+				model: models.stories,
+				contextSize: 256,
+				parallel: 1,
+				speculative: speculative
+					? { type: 'draft-simple', draftModel: models.stories }
+					: undefined,
+				args: quiet,
+			});
+			try {
+				return await engine.complete({
+					prompt: 'Once upon a time',
+					n_predict: 40,
+					temperature: 0,
+					ignore_eos: true,
+				});
+			} finally {
+				await engine.close();
+			}
+		};
+		const plain = await run(false);
+		const drafted = await run(true);
+		expect(drafted.content).toBe(plain.content);
+		expect(Number(drafted.timings?.draft_n_accepted)).toBeGreaterThan(0);
 	});
 });
 
@@ -546,6 +589,7 @@ describe('slots', () => {
 					engine.chat({
 						messages: [{ role: 'user', content: prompt }],
 						max_tokens: 10,
+						ignore_eos: true,
 						temperature: 0,
 					})
 				)
@@ -573,6 +617,16 @@ describe('slots', () => {
 			});
 			expect(full.stop_type).toBe('limit');
 			expect(full.truncated).toBe(true);
+			const fullChat = await engine.chat({
+				messages: [{ role: 'user', content: 'Once upon a time' }],
+				max_tokens: 1000,
+				ignore_eos: true,
+			});
+			expect(fullChat.finishReason).toBe('length');
+			expect(
+				(fullChat.usage?.prompt_tokens ?? 0)
+					+ (fullChat.usage?.completion_tokens ?? 0)
+			).toBe(128);
 			expect((full.tokens_evaluated ?? 0) + (full.tokens_predicted ?? 0)).toBe(128);
 		} finally {
 			await engine.close();
