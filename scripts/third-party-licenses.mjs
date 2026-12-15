@@ -22,6 +22,11 @@ const COMPONENTS = [
 	},
 	{ name: 'nlohmann/json', file: 'licenses/LICENSE-jsonhpp' },
 	{ name: 'shaderc (Vulkan backend)', file: 'licenses/LICENSE-shaderc' },
+	{
+		// not in the submodule: the Linux builds compile against a pinned release (VULKAN_HEADERS in release.yml)
+		name: 'Vulkan-Headers, vulkan.hpp (Vulkan backend)',
+		notice: 'Copyright 2015-2026 The Khronos Group Inc.\nLicensed under Apache-2.0 OR MIT; distributed here under MIT.',
+	},
 	{ name: 'cpp-httplib', file: 'vendor/cpp-httplib/LICENSE' },
 	{ name: 'wuffs', file: 'vendor/wuffs/LICENSE' },
 	{ name: 'sha256', file: 'vendor/hash/sha256/LICENSE' },

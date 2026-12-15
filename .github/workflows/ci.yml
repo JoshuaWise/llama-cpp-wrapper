@@ -55,6 +55,14 @@ jobs:
       # llama-server too, for the parity test
       - run: npm run build:native -- --server
 
+      # the compiler's recorded dependencies, not just CMake's choice
+      - name: Check the build used the pinned Vulkan headers
+        if: runner.os == 'Linux'
+        run: |
+          deps=$(ninja -C build/${{ matrix.platform }} -t deps)
+          echo "$deps" | grep -q '/usr/local/include/vulkan/vulkan_core.h'
+          ! echo "$deps" | grep -q '/usr/include/vulkan/vulkan_core.h'
+
       - uses: actions/cache@v4
         with:
           path: test/models
@@ -81,3 +89,25 @@ jobs:
         with:
           name: prebuilds-${{ matrix.platform }}
           path: prebuilds/${{ matrix.platform }}
+
+  # CUDA is never published, but its from-source build must keep working. It's slow, so it runs on main and on
+  # dispatch (as for llama.cpp bumps), not on every pull request.
+  cuda:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    timeout-minutes: 240
+    steps:
+      # before checkout, which needs git for submodules; the Vulkan backend builds its shader compiler with Python
+      - run: |
+          apt-get update
+          apt-get install -y git ca-certificates curl xz-utils python3 cmake ninja-build libvulkan-dev
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm run build:native -- --cuda
+      - run: test -f prebuilds/linux-x64/libggml-cuda.so

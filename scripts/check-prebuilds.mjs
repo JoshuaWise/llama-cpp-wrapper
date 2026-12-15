@@ -4,8 +4,14 @@ import path from 'node:path';
 
 const root = path.resolve(import.meta.dirname, '..');
 
-// The newest symbol versions Linux binaries may require: those of manylinux_2_28 (glibc 2.28, GCC 8's libstdc++).
-const LINUX_MINIMUM = { GLIBC: '2.28', GLIBCXX: '3.4.25', CXXABI: '1.3.11' };
+// The newest symbol versions Linux binaries may require: those of manylinux_2_28 (glibc 2.28, GCC 8's libstdc++ and
+// libgcc_s).
+const LINUX_MINIMUM = {
+	GLIBC: '2.28',
+	GLIBCXX: '3.4.25',
+	CXXABI: '1.3.11',
+	GCC: '7.0.0',
+};
 
 // What each published platform directory must contain, beyond the addon, and what its binaries may require.
 const PLATFORMS = {
@@ -97,7 +103,7 @@ function elfInfo(file) {
 	);
 	const versions = {};
 	for (const [, lib, version] of out.matchAll(
-		/\bName: (GLIBC|GLIBCXX|CXXABI)_([\d.]+)\b/g
+		/\bName: (GLIBC|GLIBCXX|CXXABI|GCC)_([\d.]+)\b/g
 	)) {
 		if (compareVersions(version, versions[lib] ?? '0') > 0) versions[lib] = version;
 	}

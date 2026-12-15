@@ -19,7 +19,7 @@ function loadNative(): NativeBinding {
 		}
 		throw new Error(
 			`llama-cpp-wrapper: unsupported platform ${platform} (supported: ${SUPPORTED_PLATFORMS.join(', ')}); `
-				+ 'other platforms must build from source with "npm run build:native"'
+				+ 'other platforms must build from source, in a git checkout of llama-cpp-wrapper'
 		);
 	}
 }
