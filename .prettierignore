@@ -1,3 +1,4 @@
 .github/
 dist/
 test/fixtures/
+test/tsan.supp
