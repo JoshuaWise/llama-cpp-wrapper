@@ -33,8 +33,9 @@ route_response run_route(server_routes & routes, route_handler handler, const st
 
     route_response response{res->status, ""};
     try {
-        // a stopped non-streamed handler returns an empty response; a stopped stream just ends
-        if (!res->is_stream() && res->data.empty() && should_stop()) {
+        // a stopped non-streamed handler returns an empty response (or an error, if the engine stopped first); a
+        // stopped stream just ends
+        if (!res->is_stream() && (res->data.empty() || res->status >= 400) && should_stop()) {
             response.stopped_early = true;
         }
         if (res->is_stream()) {
@@ -44,9 +45,11 @@ route_response run_route(server_routes & routes, route_handler handler, const st
                 chunk.clear();
                 const bool stop_requested = should_stop();
                 more = res->next(chunk);
-                // the generator ends with no output when stopped; a stop requested after its final event doesn't count
+                // the generator ends with no output when stopped (or with an error event, if the engine stopped while
+                // it waited); a stop requested after its final event doesn't count
                 if (!more) {
-                    response.stopped_early = stop_requested || (chunk.empty() && should_stop());
+                    const bool error_event = chunk.rfind("data: {\"error\"", 0) == 0;
+                    response.stopped_early = stop_requested || ((chunk.empty() || error_event) && should_stop());
                 }
                 if (!chunk.empty()) {
                     on_chunk(std::move(chunk));

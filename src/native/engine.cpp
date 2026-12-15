@@ -41,13 +41,15 @@ struct request_state {
     std::atomic<bool> stop{false};
     // set with `stop` when the engine closes, as opposed to the caller cancelling
     std::atomic<bool> engine_closing{false};
+    // set with `stop` when the caller cancels; takes priority over a close
+    std::atomic<bool> cancelled{false};
     std::atomic<bool> done{false};
     std::thread thread;
 };
 
 // The response of a request that stopped early: cancelled by the caller, or stopped by the engine closing.
 route_response stopped_response(const request_state & request) {
-    if (request.engine_closing) {
+    if (request.engine_closing && !request.cancelled) {
         return {503, R"({"error":{"code":503,"message":"the engine was closed","type":"unavailable_error"}})"};
     }
     return {499, R"({"error":{"code":499,"message":"the request was cancelled","type":"abort"}})"};
@@ -96,6 +98,7 @@ class engine_core {
 };
 
 const engine_error load_aborted{499, "abort", "the load was aborted"};
+const engine_error load_closed{503, "unavailable_error", "the engine was closed during the load"};
 
 // The engine metadata the TypeScript layer exposes, from llama.cpp's server metadata.
 std::string meta_json(const server_context_meta & meta, const common_params & params) {
@@ -215,13 +218,16 @@ void engine_core::close() {
 // Engines of one Node environment (the main thread or a worker); main thread only.
 struct env_data {
     std::set<std::shared_ptr<engine_core>> engines;
+    // process.reallyExit as it was before this addon wrapped it
+    Napi::FunctionReference really_exit;
 };
 
 void close_all(env_data * data);
 
-// Every live environment's engines. process.exit() skips the environments' cleanup hooks; the 'exit' listener closes
-// the engines first, and this exit handler is the fallback for exits that don't emit 'exit' (it runs before the GPU
-// driver's own exit handlers, which would tear down a device that a model still uses).
+// Every live environment's engines, for the last-resort exit handler: process.exit() skips the environments' cleanup
+// hooks, and engine_init's 'exit' listener and process.reallyExit wrapper normally close the engines first. This
+// handler runs before the GPU driver's own exit handlers, but after the destructors of statics llama.cpp creates while
+// running, so it can't protect an engine that's mid-decode.
 std::mutex env_registry_mutex;
 std::set<env_data *> env_registry;
 
@@ -365,8 +371,12 @@ void start_close(Napi::Env env, const std::shared_ptr<engine_core> & core) {
                                [](Napi::Env, void *, close_context * context) { delete context; });
         context.release();
     } catch (const Napi::Error &) {
-        // the environment is shutting down and can't deliver a result: close synchronously instead
+        // no thread-safe function (the environment is shutting down): close synchronously instead
         core->close();
+        for (auto & waiter : core->close_waiters) {
+            waiter.Resolve(env.Undefined());
+        }
+        core->close_waiters.clear();
         return;
     }
     try {
@@ -489,6 +499,8 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
                 std::lock_guard<std::mutex> lock(core->mutex);
                 if (core->state == engine_state::loading) {
                     core->state = engine_state::failed;
+                } else if (core->state == engine_state::closing && std::get<engine_error>(result).type == "abort") {
+                    result = load_closed;
                 }
             }
             auto data = std::make_unique<load_result>(std::move(result));
@@ -524,7 +536,10 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
         handle.Set("promise", deferred.Promise());
 
         auto request = std::make_shared<request_state>();
-        handle.Set("cancel", Napi::Function::New(env, [request](const Napi::CallbackInfo &) { request->stop = true; }));
+        handle.Set("cancel", Napi::Function::New(env, [request](const Napi::CallbackInfo &) {
+                       request->cancelled = true;
+                       request->stop = true;
+                   }));
 
         const route_handler handler = find_route(route);
         if (handler == nullptr) {
@@ -547,6 +562,9 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
                     env, {503, "unavailable_error", closed ? "the engine is closed" : "the engine isn't loaded"}));
                 return handle;
             }
+            auto tsfn = request_tsfn::New(env, "llama-cpp-wrapper request", 0, 1, context.get(),
+                                          [](Napi::Env, void *, request_context * context) { delete context; });
+            context.release();
             // reap the threads of finished requests, so a long-lived engine doesn't accumulate them
             auto & requests = core->requests;
             for (auto it = requests.begin(); it != requests.end();) {
@@ -557,9 +575,6 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
                     ++it;
                 }
             }
-            auto tsfn = request_tsfn::New(env, "llama-cpp-wrapper request", 0, 1, context.get(),
-                                          [](Napi::Env, void *, request_context * context) { delete context; });
-            context.release();
             try {
                 request->thread = std::thread([core = core.get(), request, tsfn, handler,
                                                body = std::move(body)]() mutable {
@@ -573,7 +588,7 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
                                 }
                             });
                         // closing ends a stream with an error event rather than early, so it counts regardless
-                        if (response.stopped_early || request->engine_closing) {
+                        if (response.stopped_early) {
                             response = stopped_response(*request);
                         }
                         post_event(tsfn, std::make_unique<request_event>(request_event{true, "", std::move(response)}));
@@ -640,12 +655,27 @@ void engine_init(Napi::Env env, Napi::Object exports) {
         }
         env.SetInstanceData<env_data, forget_env>(data);
         env.AddCleanupHook([data] { close_all(data); });
-        // process.exit() and uncaught exceptions emit 'exit' before exit() runs the C++ exit handlers, among them the
-        // destructors of llama.cpp's function-local statics (e.g. the Vulkan shader cache) that a model still uses
+        // The engines must be closed before exit() runs the C++ exit handlers, among them the destructors of
+        // llama.cpp's function-local statics (e.g. the Vulkan shader cache) that a running model still uses.
+        // process.exit() and uncaught exceptions emit 'exit' first: this listener goes first, so another listener
+        // that throws or exits can't skip it. Every exit path ends in process.reallyExit, which is wrapped too.
         Napi::Object process = env.Global().Get("process").As<Napi::Object>();
-        process.Get("on").As<Napi::Function>().Call(
-            process, {Napi::String::New(env, "exit"),
-                      Napi::Function::New(env, [data](const Napi::CallbackInfo &) { close_all(data); })});
+        process.Get("prependListener")
+            .As<Napi::Function>()
+            .Call(process, {Napi::String::New(env, "exit"),
+                            Napi::Function::New(env, [data](const Napi::CallbackInfo &) { close_all(data); })});
+        Napi::Value really_exit = process.Get("reallyExit");
+        if (really_exit.IsFunction()) {
+            data->really_exit = Napi::Persistent(really_exit.As<Napi::Function>());
+            process.Set("reallyExit", Napi::Function::New(env, [data](const Napi::CallbackInfo & info) {
+                            close_all(data);
+                            std::vector<napi_value> args(info.Length());
+                            for (size_t i = 0; i < info.Length(); i++) {
+                                args[i] = info[i];
+                            }
+                            return data->really_exit.Call(info.This(), args);
+                        }));
+        }
     }
     exports.Set("Engine", engine_wrap::define(env));
 }

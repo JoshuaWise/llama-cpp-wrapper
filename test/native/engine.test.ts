@@ -43,9 +43,15 @@ async function loadError(args: string[]): Promise<LoadError> {
 // Runs a script in a fresh Node process with the addon loaded as `addon`; returns its last stdout line, parsed.
 function inChild(
 	script: string,
-	options: { env?: NodeJS.ProcessEnv; cwd?: string; nodeArgs?: string[] } = {}
+	options: {
+		env?: NodeJS.ProcessEnv;
+		cwd?: string;
+		nodeArgs?: string[];
+		before?: string;
+	} = {}
 ) {
 	const source = `
+		${options.before ?? ''}
 		const m = { exports: {} };
 		process.dlopen(m, ${JSON.stringify(addonPath)});
 		const addon = m.exports;
@@ -385,13 +391,26 @@ describe('engine close', () => {
 		await closing;
 	});
 
+	it('reports a request cancelled just before close() as cancelled', async () => {
+		const engine = new (native().Engine)();
+		await engine.load(storiesArgs);
+		const req = engine.request(
+			'chat_completions',
+			chatBody('Once upon a time', 10_000, true),
+			() => {}
+		);
+		req.cancel();
+		await engine.close();
+		expect((await req.promise).status).toBe(499);
+	});
+
 	it('works while a load is in progress', async () => {
 		const engine = new (native().Engine)();
 		const load = engine.load(storiesArgs);
 		await engine.close();
 		await load.then(
 			() => undefined,
-			(err) => expect(err.type).toBe('abort')
+			(err) => expect(err.type).toBe('unavailable_error')
 		);
 	});
 });
@@ -586,6 +605,71 @@ describe('process integration', () => {
 			signal: null,
 			status: 1,
 		});
+	});
+
+	it('closes engines before exiting even when another exit listener throws or exits', () => {
+		// listeners registered before the addon loaded run first; one that throws or exits skips the rest
+		for (const listener of [
+			'() => { throw new Error("listener"); }',
+			'(code) => process.exit(code)',
+		]) {
+			const script = `
+				const engine = new addon.Engine();
+				await engine.load(${JSON.stringify(storiesArgs)});
+				engine.request('chat_completions', ${JSON.stringify(chatBody('Once upon a time', 10_000, true))}, () => {});
+				setTimeout(() => process.exit(0), 5);
+			`;
+			const child = inChild(script, { before: `process.on('exit', ${listener});` });
+			expect({ listener, signal: child.signal }).toEqual({
+				listener,
+				signal: null,
+			});
+		}
+	});
+
+	it('closes engines on a direct process.reallyExit()', () => {
+		const script = `
+			const engine = new addon.Engine();
+			await engine.load(${JSON.stringify(storiesArgs)});
+			engine.request('chat_completions', ${JSON.stringify(chatBody('Once upon a time', 10_000, true))}, () => {});
+			setTimeout(() => process.reallyExit(0), 5);
+		`;
+		const child = inChild(script);
+		expect({ signal: child.signal, status: child.status }).toEqual({
+			signal: null,
+			status: 0,
+		});
+	});
+
+	it('runs engines in worker threads, which can be terminated mid-generation', () => {
+		const worker = `
+			const m = { exports: {} };
+			process.dlopen(m, ${JSON.stringify(addonPath)});
+			const engine = new m.exports.Engine();
+			engine.load(${JSON.stringify(storiesArgs)}).then(() => {
+				engine.request('chat_completions', ${JSON.stringify(chatBody('Once upon a time', 10_000, true))}, () => {});
+				require('node:worker_threads').parentPort.postMessage('generating');
+			});
+		`;
+		const script = `
+			const { Worker } = require('node:worker_threads');
+			const start = () => new Promise((resolve) => {
+				const w = new Worker(${JSON.stringify(worker)}, { eval: true });
+				w.on('message', () => resolve(w));
+			});
+			const first = await start();
+			await new Promise((r) => setTimeout(r, 20));
+			await first.terminate();
+			await start(); // the process exits while this one generates
+			console.log(JSON.stringify({ ok: true }));
+			process.exit(0);
+		`;
+		const child = inChild(script);
+		expect({ signal: child.signal, status: child.status }).toEqual({
+			signal: null,
+			status: 0,
+		});
+		expect(JSON.parse(child.last)).toEqual({ ok: true });
 	});
 
 	it('exits cleanly with engines still loaded and requests in flight', () => {
