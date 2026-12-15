@@ -1,0 +1,104 @@
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 7ab89cc..1820205 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -29,32 +29,6 @@ class common_params_fit_exception : public std::runtime_error {
+     using std::runtime_error::runtime_error;
+ };
+ 
+-// RAII: send llama logs below min_level to the debug log
+-struct common_fit_log_scope {
+-    common_fit_log_scope(ggml_log_level min_level) : min_level(min_level) {
+-        llama_log_get(&original_logger.callback, &original_logger.user_data);
+-        llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+-            const common_fit_log_scope * self = (const common_fit_log_scope *) user_data;
+-            const ggml_log_level level_eff = level >= self->min_level ? level : GGML_LOG_LEVEL_DEBUG;
+-            self->original_logger.callback(level_eff, text, self->original_logger.user_data);
+-        }, this);
+-    }
+-
+-    ~common_fit_log_scope() {
+-        llama_log_set(original_logger.callback, original_logger.user_data);
+-    }
+-
+-    common_fit_log_scope(const common_fit_log_scope &) = delete;
+-    common_fit_log_scope & operator=(const common_fit_log_scope &) = delete;
+-
+-private:
+-    struct {
+-        ggml_log_callback callback;
+-        void * user_data;
+-    } original_logger;
+-    ggml_log_level min_level;
+-};
+-
+ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+         const std::vector<std::string> & paths_model,
+         const llama_model_params * mparams,
+@@ -65,7 +39,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+         uint32_t & hp_n_ctx_train,
+         uint32_t & hp_n_expert,
+         ggml_log_level log_level) {
+-    common_fit_log_scope log_scope(log_level);
++    common_log_demote_scope log_scope(log_level);
+ 
+     llama_model_params mparams_copy = *mparams;
+     mparams_copy.no_alloc  = true;
+@@ -173,7 +147,7 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
+         uint32_t * n_ctx_train,
+         uint32_t * n_ctx,
+         ggml_log_level log_level) {
+-    common_fit_log_scope log_scope(log_level);
++    common_log_demote_scope log_scope(log_level);
+ 
+     llama_model_params mparams_copy = *mparams;
+     mparams_copy.no_alloc  = true;
+diff --git a/common/log.cpp b/common/log.cpp
+index 25f1268..e143b2b 100644
+--- a/common/log.cpp
++++ b/common/log.cpp
+@@ -558,7 +558,20 @@ int common_log_get_verbosity(enum ggml_log_level level) {
+     }
+ }
+ 
++static thread_local enum ggml_log_level g_demote_min_level = GGML_LOG_LEVEL_NONE;
++
++common_log_demote_scope::common_log_demote_scope(enum ggml_log_level min_level) : prev_min_level(g_demote_min_level) {
++    g_demote_min_level = min_level;
++}
++
++common_log_demote_scope::~common_log_demote_scope() {
++    g_demote_min_level = prev_min_level;
++}
++
+ void common_log_default_callback(enum ggml_log_level level, const char * text, void * /*user_data*/) {
++    if (level < g_demote_min_level) {
++        level = GGML_LOG_LEVEL_DEBUG;
++    }
+     auto verbosity = common_log_get_verbosity(level);
+     if (verbosity <= common_log_verbosity_thold) {
+         common_log_add(common_log_main(), level, "%s", text);
+diff --git a/common/log.h b/common/log.h
+index 93ea58e..b55a7fd 100644
+--- a/common/log.h
++++ b/common/log.h
+@@ -51,6 +51,19 @@ int common_log_get_verbosity(enum ggml_log_level level);
+ 
+ void common_log_default_callback(enum ggml_log_level level, const char * text, void * user_data);
+ 
++// while alive, messages that common_log_default_callback receives on the current thread below min_level are demoted
++// to debug; thread-local, so it doesn't affect other threads (unlike swapping the process-wide llama_log_set callback)
++struct common_log_demote_scope {
++    explicit common_log_demote_scope(enum ggml_log_level min_level);
++    ~common_log_demote_scope();
++
++    common_log_demote_scope(const common_log_demote_scope &) = delete;
++    common_log_demote_scope & operator=(const common_log_demote_scope &) = delete;
++
++private:
++    enum ggml_log_level prev_min_level;
++};
++
+ // the common_log uses an internal worker thread to print/write log messages
+ // when the worker thread is paused, incoming log messages are discarded
+ struct common_log;

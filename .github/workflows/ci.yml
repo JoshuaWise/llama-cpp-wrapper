@@ -45,6 +45,13 @@ jobs:
 
       - run: npm run build:native
 
+      - uses: actions/cache@v4
+        with:
+          path: test/models
+          key: test-models-${{ hashFiles('scripts/fetch-test-models.mjs') }}
+
+      - run: npm run fetch-test-models
+
       - name: Test
         env:
           # the runners have no GPU: select the software Vulkan device explicitly

@@ -1,0 +1,50 @@
+#include "args.h"
+
+#include "gpu.h"
+
+#include "arg.h"
+#include "common.h"
+#include "server-context.h"
+
+#include <mutex>
+
+// Some option handlers change process-wide state (the logger, a static list of buffer type names, the backend
+// registry), so parsing is serialized across engines.
+static std::mutex parse_mutex;
+
+// Whether a model is to be downloaded rather than read from a local file.
+static bool is_remote(const common_params_model & model) {
+    return !model.url.empty() || !model.hf_repo.empty() || !model.docker_repo.empty();
+}
+
+// Trims the trailing newlines and the per-option usage text that llama.cpp appends to some error messages.
+static std::string first_line(const std::string & message) {
+    const size_t end = message.find('\n');
+    return end == std::string::npos ? message : message.substr(0, end);
+}
+
+std::optional<args_error> parse_engine_args(const std::vector<std::string> & args, common_params & params) {
+    std::vector<std::string> argv_storage = {"llama-cpp-wrapper"};
+    argv_storage.insert(argv_storage.end(), args.begin(), args.end());
+    std::vector<char *> argv;
+    for (auto & arg : argv_storage) {
+        argv.push_back(arg.data());
+    }
+
+    std::lock_guard<std::mutex> lock(parse_mutex);
+    std::string error;
+    if (!common_params_parse_no_exit((int)argv.size(), argv.data(), params, LLAMA_EXAMPLE_SERVER, error)) {
+        return args_error{first_line(error), false};
+    }
+    if (is_remote(params.model) || is_remote(params.mmproj) || is_remote(params.speculative.draft.mparams)) {
+        return args_error{"downloading models isn't supported; pass local files (-m, --mmproj, --model-draft)", false};
+    }
+    if (params.model.path.empty()) {
+        return args_error{"a model is required (-m)", false};
+    }
+    if (auto reason = enforce_gpu_placement(params)) {
+        return args_error{*reason, true};
+    }
+    server_prepare_params(params);
+    return std::nullopt;
+}

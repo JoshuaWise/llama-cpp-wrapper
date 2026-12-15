@@ -39,6 +39,7 @@
         "prepare": "tsc",
         "watch": "tsc --watch",
         "build:native": "node scripts/build-native.mjs",
+        "fetch-test-models": "node scripts/fetch-test-models.mjs",
         "prettier": "prettier --write src/ts/** test/** scripts/**",
         "clang-format": "clang-format -i src/native/*.cpp src/native/*.h",
         "pretest": "tsc",

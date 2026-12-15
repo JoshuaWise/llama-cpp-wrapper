@@ -1,0 +1,538 @@
+#include "engine.h"
+
+#include "args.h"
+#include "backend.h"
+#include "gpu.h"
+#include "request.h"
+#include "routes.h"
+
+#include "common.h"
+#include "server-context.h"
+
+#include <atomic>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <thread>
+#include <variant>
+#include <vector>
+
+namespace {
+
+// An error reported to JS: rejected promises carry `status` and `type` (llama.cpp's error types, plus "no_gpu_error"
+// and "abort") on the Error object.
+struct engine_error {
+    int status;
+    std::string type;
+    std::string message;
+};
+
+enum class engine_state { created, loading, ready, failed, closing, closed };
+
+// Closes every engine when the process exits; see close_all_at_exit().
+void register_exit_handler();
+
+// One in-flight request, shared between the JS-facing handle and the thread running it.
+struct request_state {
+    std::atomic<bool> stop{false};
+    std::atomic<bool> done{false};
+    std::thread thread;
+};
+
+/*
+ * An engine: one loaded model served by llama.cpp's server engine (server_context + server_routes), with a loop
+ * thread, a load thread, one thread per request, and a close thread. Every thread except the close thread is joined
+ * by close(); the close thread, by the main thread. The object outlives all of them: it's owned by the environment's
+ * registry until its close completes.
+ */
+class engine_core {
+  public:
+    // Loads the model; runs on the load thread. Returns the engine's metadata as JSON.
+    std::variant<std::string, engine_error> load(const std::vector<std::string> & args);
+
+    // Stops and frees everything: cancels a running load, stops requests, terminates the loop, joins those threads,
+    // and frees the model and its contexts. Runs once, on the close thread or (at environment teardown) the main
+    // thread.
+    void close();
+
+    std::mutex mutex;
+    engine_state state = engine_state::created;           // guarded by mutex
+    std::vector<std::shared_ptr<request_state>> requests; // guarded by mutex
+    std::atomic<bool> load_abort{false};
+
+    std::thread load_thread;
+    std::thread loop_thread;
+    std::thread close_thread;
+
+    // Main thread only.
+    bool close_started = false;
+    std::vector<Napi::Promise::Deferred> close_waiters;
+
+    // Written by the load thread before the engine becomes ready; read by the request and close threads after.
+    common_params params;
+    std::unique_ptr<server_context> ctx;
+    std::unique_ptr<server_routes> routes;
+
+  private:
+    bool holds_backend = false;
+};
+
+const engine_error load_aborted{499, "abort", "the load was aborted"};
+
+// The engine metadata the TypeScript layer exposes, from llama.cpp's server metadata.
+std::string meta_json(const server_context_meta & meta, const common_params & params) {
+    json modalities = json::object();
+    modalities["image"] = meta.has_inp_image;
+    modalities["audio"] = meta.has_inp_audio;
+    modalities["video"] = meta.has_inp_video;
+    json j = json::object();
+    j["context_size"] = meta.slot_n_ctx;
+    j["slots"] = params.n_parallel;
+    j["train_context_size"] = meta.model_n_ctx_train;
+    j["modalities"] = modalities;
+    j["chat_template_caps"] = meta.chat_template_caps;
+    return j.dump();
+}
+
+std::variant<std::string, engine_error> engine_core::load(const std::vector<std::string> & args) {
+    backend_acquire();
+    holds_backend = true;
+    register_exit_handler(); // after the GPU driver loaded, so that this exit handler runs before the driver's
+    if (auto reason = gpu_unavailable_reason()) {
+        return engine_error{500, "no_gpu_error", *reason};
+    }
+    if (auto error = parse_engine_args(args, params)) {
+        if (error->no_gpu) {
+            return engine_error{400, "no_gpu_error", error->message};
+        }
+        return engine_error{400, "invalid_request_error", error->message};
+    }
+    if (load_abort) {
+        return load_aborted;
+    }
+
+    params.load_progress_callback = [](float, void * user_data) {
+        return !static_cast<engine_core *>(user_data)->load_abort.load();
+    };
+    params.load_progress_callback_user_data = this;
+    ctx = std::make_unique<server_context>();
+    routes = std::make_unique<server_routes>(params, *ctx);
+    if (!ctx->load_model(params)) {
+        routes.reset();
+        ctx.reset();
+        if (load_abort) {
+            return load_aborted;
+        }
+        return engine_error{500, "server_error",
+                            "failed to load model '" + params.model.path + "' with context size " +
+                                std::to_string(params.n_ctx) + " (llama.cpp's log has the details)"};
+    }
+    routes->update_meta(*ctx);
+    std::string meta = meta_json(ctx->get_meta(), params);
+
+    std::lock_guard<std::mutex> lock(mutex);
+    if (load_abort) {
+        routes.reset();
+        ctx.reset();
+        return load_aborted;
+    }
+    state = engine_state::ready;
+    loop_thread = std::thread([this] { ctx->start_loop(); });
+    return meta;
+}
+
+void engine_core::close() {
+    std::vector<std::shared_ptr<request_state>> stopping;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        state = engine_state::closing;
+        load_abort = true;
+        for (auto & request : requests) {
+            request->stop = true;
+        }
+        stopping.swap(requests);
+    }
+    if (load_thread.joinable()) {
+        load_thread.join();
+    }
+    if (ctx) {
+        ctx->terminate(); // ends the loop, and makes every waiting request fail promptly
+    }
+    for (auto & request : stopping) {
+        request->thread.join();
+    }
+    if (loop_thread.joinable()) {
+        loop_thread.join();
+    }
+    routes.reset();
+    ctx.reset();
+    if (holds_backend) {
+        backend_release();
+        holds_backend = false;
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    state = engine_state::closed;
+}
+
+// Engines of one Node environment (the main thread or a worker); main thread only.
+struct env_data {
+    std::set<std::shared_ptr<engine_core>> engines;
+};
+
+void close_all(env_data * data);
+
+// Every live environment's engines. process.exit() skips the environments' cleanup hooks and goes straight to the
+// process's exit handlers, among them the GPU driver's, which would tear down a device that a model still uses.
+std::mutex env_registry_mutex;
+std::set<env_data *> env_registry;
+
+void close_all_at_exit() {
+    std::lock_guard<std::mutex> lock(env_registry_mutex);
+    for (env_data * data : env_registry) {
+        close_all(data);
+    }
+}
+
+void register_exit_handler() {
+    static std::once_flag once;
+    std::call_once(once, [] { std::atexit(close_all_at_exit); });
+}
+
+void forget_env(Napi::Env, env_data * data) {
+    {
+        std::lock_guard<std::mutex> lock(env_registry_mutex);
+        env_registry.erase(data);
+    }
+    delete data;
+}
+
+Napi::Value make_error(Napi::Env env, const engine_error & error) {
+    Napi::Error e = Napi::Error::New(env, error.message);
+    e.Set("status", Napi::Number::New(env, error.status));
+    e.Set("type", Napi::String::New(env, error.type));
+    return e.Value();
+}
+
+// Load completion, delivered to the main thread.
+
+struct load_context {
+    Napi::Promise::Deferred deferred;
+    Napi::ObjectReference self; // keeps the JS engine object (and so the engine) alive while loading
+};
+using load_result = std::variant<std::string, engine_error>;
+
+void deliver_load(Napi::Env env, Napi::Function, load_context * context, load_result * data) {
+    std::unique_ptr<load_result> result(data);
+    if (env == nullptr) {
+        return;
+    }
+    if (const auto * meta = std::get_if<std::string>(result.get())) {
+        context->deferred.Resolve(Napi::String::New(env, *meta));
+    } else {
+        context->deferred.Reject(make_error(env, std::get<engine_error>(*result)));
+    }
+}
+using load_tsfn = Napi::TypedThreadSafeFunction<load_context, load_result, deliver_load>;
+
+// Request events (streamed chunks, then the final response), delivered to the main thread in order.
+
+struct request_context {
+    Napi::Promise::Deferred deferred;
+    Napi::ObjectReference self; // keeps the JS engine object alive while the request runs
+    Napi::FunctionReference on_chunk;
+    Napi::Reference<Napi::Value> callback_error;
+    std::shared_ptr<request_state> request;
+};
+struct request_event {
+    bool done;
+    std::string chunk;
+    route_response response;
+};
+
+void deliver_request_event(Napi::Env env, Napi::Function, request_context * context, request_event * data) {
+    std::unique_ptr<request_event> event(data);
+    if (env == nullptr) {
+        return;
+    }
+    if (!event->done) {
+        if (!context->on_chunk.IsEmpty() && context->callback_error.IsEmpty()) {
+            try {
+                context->on_chunk.Call({Napi::String::New(env, event->chunk)});
+            } catch (const Napi::Error & e) {
+                // the caller's chunk callback threw: stop the request and reject with what it threw
+                context->callback_error = Napi::Reference<Napi::Value>::New(e.Value(), 1);
+                context->request->stop = true;
+            }
+        }
+        return;
+    }
+    if (!context->callback_error.IsEmpty()) {
+        context->deferred.Reject(context->callback_error.Value());
+        return;
+    }
+    Napi::Object response = Napi::Object::New(env);
+    response.Set("status", Napi::Number::New(env, event->response.status));
+    response.Set("body", Napi::String::New(env, event->response.body));
+    context->deferred.Resolve(response);
+}
+using request_tsfn = Napi::TypedThreadSafeFunction<request_context, request_event, deliver_request_event>;
+
+// Queues an event for the main thread. Returns false if the environment is shutting down.
+bool post_event(request_tsfn & tsfn, std::unique_ptr<request_event> event) {
+    if (tsfn.BlockingCall(event.get()) != napi_ok) {
+        return false;
+    }
+    event.release();
+    return true;
+}
+
+// Close completion, delivered to the main thread.
+
+struct close_context {
+    std::shared_ptr<engine_core> core;
+};
+
+void deliver_close(Napi::Env env, Napi::Function, close_context * context, int * data) {
+    delete data;
+    if (env == nullptr) {
+        return;
+    }
+    auto core = context->core;
+    if (core->close_thread.joinable()) {
+        core->close_thread.join();
+    }
+    for (auto & waiter : core->close_waiters) {
+        waiter.Resolve(env.Undefined());
+    }
+    core->close_waiters.clear();
+    if (auto * data = env.GetInstanceData<env_data>()) {
+        data->engines.erase(core);
+    }
+}
+using close_tsfn = Napi::TypedThreadSafeFunction<close_context, int, deliver_close>;
+
+// Starts closing an engine on its close thread, once; main thread only.
+void start_close(Napi::Env env, const std::shared_ptr<engine_core> & core) {
+    if (core->close_started) {
+        return;
+    }
+    core->close_started = true;
+    auto tsfn = close_tsfn::New(env, "llama-cpp-wrapper close", 0, 1, new close_context{core},
+                                [](Napi::Env, void *, close_context * context) { delete context; });
+    core->close_thread = std::thread([core = core.get(), tsfn]() mutable {
+        core->close();
+        auto done = std::make_unique<int>(0);
+        if (tsfn.BlockingCall(done.get()) == napi_ok) {
+            done.release();
+        }
+        tsfn.Release();
+    });
+}
+
+// Closes every engine of an environment that's shutting down, synchronously; its event loop no longer runs.
+void close_all(env_data * data) {
+    for (const auto & core : data->engines) {
+        if (!core->close_started) {
+            core->close_started = true;
+            core->close();
+        }
+        if (core->close_thread.joinable()) {
+            core->close_thread.join();
+        }
+    }
+    data->engines.clear();
+}
+
+/*
+ * The JS-facing Engine object:
+ *   new Engine()
+ *   load(args: string[]): Promise<string>       resolves with the metadata JSON
+ *   cancelLoad(): void
+ *   request(route, body, onChunk?): { promise: Promise<{ status, body }>, cancel(): void }
+ *   close(): Promise<void>                       idempotent
+ * An engine that's garbage-collected without close() is closed in the background.
+ */
+class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
+  public:
+    static Napi::Function define(Napi::Env env) {
+        return DefineClass(env, "Engine",
+                           {
+                               InstanceMethod<&engine_wrap::load>("load"),
+                               InstanceMethod<&engine_wrap::cancel_load>("cancelLoad"),
+                               InstanceMethod<&engine_wrap::request>("request"),
+                               InstanceMethod<&engine_wrap::close>("close"),
+                           });
+    }
+
+    engine_wrap(const Napi::CallbackInfo & info) : Napi::ObjectWrap<engine_wrap>(info) {
+        core = std::make_shared<engine_core>();
+        info.Env().GetInstanceData<env_data>()->engines.insert(core);
+    }
+
+    ~engine_wrap() override {
+        try {
+            start_close(Env(), core);
+        } catch (const Napi::Error &) {
+            // the environment is shutting down; its cleanup hook closes the engine
+        }
+    }
+
+  private:
+    Napi::Value load(const Napi::CallbackInfo & info) {
+        Napi::Env env = info.Env();
+        if (!info[0].IsArray()) {
+            throw Napi::TypeError::New(env, "load(args): args must be an array of strings");
+        }
+        Napi::Array array = info[0].As<Napi::Array>();
+        std::vector<std::string> args;
+        for (uint32_t i = 0; i < array.Length(); i++) {
+            Napi::Value arg = array.Get(i);
+            if (!arg.IsString()) {
+                throw Napi::TypeError::New(env, "load(args): args must be an array of strings");
+            }
+            args.push_back(arg.As<Napi::String>().Utf8Value());
+        }
+
+        auto deferred = Napi::Promise::Deferred::New(env);
+        {
+            std::lock_guard<std::mutex> lock(core->mutex);
+            if (core->state != engine_state::created) {
+                deferred.Reject(make_error(env, {500, "server_error", "load() can only be called once"}));
+                return deferred.Promise();
+            }
+            core->state = engine_state::loading;
+        }
+        auto * context = new load_context{deferred, Napi::Persistent(info.This().As<Napi::Object>())};
+        auto tsfn = load_tsfn::New(env, "llama-cpp-wrapper load", 0, 1, context,
+                                   [](Napi::Env, void *, load_context * context) { delete context; });
+        core->load_thread = std::thread([core = core.get(), tsfn, args = std::move(args)]() mutable {
+            load_result result;
+            try {
+                result = core->load(args);
+            } catch (const std::exception & e) {
+                result = engine_error{500, "server_error", e.what()};
+            }
+            if (std::holds_alternative<engine_error>(result)) {
+                std::lock_guard<std::mutex> lock(core->mutex);
+                if (core->state == engine_state::loading) {
+                    core->state = engine_state::failed;
+                }
+            }
+            auto data = std::make_unique<load_result>(std::move(result));
+            if (tsfn.BlockingCall(data.get()) == napi_ok) {
+                data.release();
+            }
+            tsfn.Release();
+        });
+        return deferred.Promise();
+    }
+
+    void cancel_load(const Napi::CallbackInfo &) { core->load_abort = true; }
+
+    Napi::Value request(const Napi::CallbackInfo & info) {
+        Napi::Env env = info.Env();
+        if (!info[0].IsString() || !info[1].IsString() || !(info[2].IsFunction() || info[2].IsUndefined())) {
+            throw Napi::TypeError::New(env, "request(route: string, body: string, onChunk?: function)");
+        }
+        const std::string route = info[0].As<Napi::String>().Utf8Value();
+        std::string body = info[1].As<Napi::String>().Utf8Value();
+        auto deferred = Napi::Promise::Deferred::New(env);
+        Napi::Object handle = Napi::Object::New(env);
+        handle.Set("promise", deferred.Promise());
+
+        auto request = std::make_shared<request_state>();
+        handle.Set("cancel", Napi::Function::New(env, [request](const Napi::CallbackInfo &) { request->stop = true; }));
+
+        const route_handler handler = find_route(route);
+        if (handler == nullptr) {
+            deferred.Reject(make_error(env, {404, "not_found_error", "unknown route: " + route}));
+            return handle;
+        }
+
+        auto * context =
+            new request_context{deferred, Napi::Persistent(info.This().As<Napi::Object>()), {}, {}, request};
+        if (info[2].IsFunction()) {
+            context->on_chunk = Napi::Persistent(info[2].As<Napi::Function>());
+        }
+
+        std::vector<std::shared_ptr<request_state>> finished;
+        {
+            std::lock_guard<std::mutex> lock(core->mutex);
+            if (core->state != engine_state::ready) {
+                delete context;
+                const bool closed = core->state == engine_state::closing || core->state == engine_state::closed;
+                deferred.Reject(make_error(
+                    env, {503, "unavailable_error", closed ? "the engine is closed" : "the engine isn't loaded"}));
+                return handle;
+            }
+            // reap the threads of finished requests, so a long-lived engine doesn't accumulate them
+            auto & requests = core->requests;
+            for (auto it = requests.begin(); it != requests.end();) {
+                if ((*it)->done) {
+                    finished.push_back(std::move(*it));
+                    it = requests.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            auto tsfn = request_tsfn::New(env, "llama-cpp-wrapper request", 0, 1, context,
+                                          [](Napi::Env, void *, request_context * context) { delete context; });
+            requests.push_back(request);
+            request->thread =
+                std::thread([core = core.get(), request, tsfn, handler, body = std::move(body)]() mutable {
+                    const std::function<bool()> should_stop = [&request] { return request->stop.load(); };
+                    route_response response =
+                        run_route(*core->routes, handler, body, should_stop, [&](std::string && chunk) {
+                            if (!post_event(tsfn, std::make_unique<request_event>(
+                                                      request_event{false, std::move(chunk), {}}))) {
+                                request->stop = true;
+                            }
+                        });
+                    post_event(tsfn, std::make_unique<request_event>(request_event{true, "", std::move(response)}));
+                    tsfn.Release();
+                    request->done = true;
+                });
+        }
+        for (auto & request : finished) {
+            request->thread.join();
+        }
+        return handle;
+    }
+
+    Napi::Value close(const Napi::CallbackInfo & info) {
+        Napi::Env env = info.Env();
+        auto deferred = Napi::Promise::Deferred::New(env);
+        bool closed;
+        {
+            std::lock_guard<std::mutex> lock(core->mutex);
+            closed = core->state == engine_state::closed;
+        }
+        if (closed && !core->close_thread.joinable()) {
+            deferred.Resolve(env.Undefined());
+        } else {
+            core->close_waiters.push_back(deferred);
+            start_close(env, core);
+        }
+        return deferred.Promise();
+    }
+
+    std::shared_ptr<engine_core> core;
+};
+
+} // namespace
+
+void engine_init(Napi::Env env, Napi::Object exports) {
+    // the module can be initialized more than once in one environment (process.dlopen of the same file)
+    if (env.GetInstanceData<env_data>() == nullptr) {
+        auto * data = new env_data();
+        {
+            std::lock_guard<std::mutex> lock(env_registry_mutex);
+            env_registry.insert(data);
+        }
+        env.SetInstanceData<env_data, forget_env>(data);
+        env.AddCleanupHook([data] { close_all(data); });
+    }
+    exports.Set("Engine", engine_wrap::define(env));
+}

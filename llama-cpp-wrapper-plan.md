@@ -308,6 +308,8 @@ The published package is one npm package containing compiled JS, type declaratio
 2. `server_prepare_params()`: the instance-side parameter adjustments that `llama-server` applies before loading a model, moved from `server.cpp` into `server-context` so embedders apply exactly the same ones.
 3. Sub-second polling in `server_response_reader` (50 ms instead of 1 s), so a cancelled request releases its slot within one micro-batch during prompt processing. All callers move to a `std::chrono::milliseconds` timeout.
 4. Argument parsing loads backends from the default search paths (the executable's directory and the current directory) only if none are loaded yet, as `llama_backend_init()` already does. Without it, `--device`, `--override-tensor`, and `--rpc` would load whatever `libggml-*` files happen to be in the host process's working directory next to the addon's own.
+5. `server_context::load_model` chains the caller's `load_progress_callback` (it used to replace it), so a load can be cancelled.
+6. `--fit` demotes llama.cpp's logs through a thread-local scope in `common_log_default_callback` instead of temporarily swapping the process-global logger, which crashed when two models were loading at once.
 
 Anything else Phase 0 uncovers (e.g. process-global state in `server-context` that breaks multiple engines per process) gets the same treatment: patch upstream, carry it temporarily, delete it when upstream lands.
 
@@ -391,6 +393,16 @@ Exit: a written note of results, the list of required upstream patches, and eith
 
 - `backend.cpp`, `args.cpp` (with denylist), `gpu.cpp` (GPU-only enforcement), `engine.cpp` (load with progress-callback cancellation, loop thread, close, finalizer, env cleanup hook), `request.cpp` + `routes.cpp` (threaded requests, TSFN streaming, cancel flag).
 - Native integration tests for load/close/request/cancel.
+
+> **Status: implemented (awaiting review).**
+>
+> - The native layer exposes an `Engine` class: `load(args)` (resolves with the metadata JSON), `cancelLoad()`, `request(route, body, onChunk?)` → `{ promise, cancel }`, and an idempotent `close()`. Each runs on its own thread (load, loop, one per request, close); results reach JS through thread-safe functions. Rejections carry llama-server's `status` and `type` (plus `no_gpu_error` and `abort`).
+> - GPU-only rules are checked on the parsed `common_params` (so `LLAMA_ARG_*` variables and `config.ini` can't bypass them): an automatic layer count becomes "all", any explicit count is rejected, as are `--device none`, CPU devices, CPU tensor overrides (`-ot …=CPU`, `--cpu-moe`, `--n-cpu-moe`, `--n-cpu-ffn`), `--no-kv-offload`, `--no-op-offload`, `--no-mmproj-offload`, a CPU projector device, and `--moe-cache-cpu-share`. Download sources are rejected after parsing as well.
+> - Found and fixed while testing:
+>   - `--fit` swaps llama.cpp's process-global logger for one pointing at a stack object; two engines loading at once crashed. Patch 6 makes that log demotion thread-local (in `common_log_default_callback`), and the addon calls `common_init()` once, as `llama-server` does, which also makes `--log-verbosity` apply to llama.cpp's own logs.
+>   - `server_context::load_model` replaced the caller's `load_progress_callback`, so loads couldn't be cancelled; patch 5 chains it.
+>   - `process.exit()` skips Node's environment cleanup hooks, so engines kept decoding while the GPU driver's exit handlers tore the device down (an intermittent crash at exit). The addon registers its own exit handler after the backends load, so it runs before the driver's, and closes every engine.
+> - Native integration tests run on Mesa's software Vulkan device here (`GGML_VK_VISIBLE_DEVICES=0`), covering load/close, streamed and plain requests, cancellation (generation, prompt, load), close during load and during requests, two engines at once, `-np 2`, every CPU-placement setting (also via environment variables), invalid and exiting arguments (also from `config.ini`), no-GPU failure, backends loaded only from the addon's own directory, GC without close, and process exit with requests in flight (repeated, since that race is intermittent).
 
 ### Phase 3 — TypeScript layer
 
