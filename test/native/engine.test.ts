@@ -539,6 +539,55 @@ describe('process integration', () => {
 		expect(JSON.parse(child.last)).toEqual({ ok: true });
 	});
 
+	it('exits cleanly while a first request is still compiling GPU pipelines', () => {
+		// right after the first request starts, the backend is compiling shaders into function-local caches, which
+		// exit() would destroy before C++ exit handlers ran
+		for (const delay of [1, 5, 20, 50, 80]) {
+			const script = `
+				const engine = new addon.Engine();
+				await engine.load(${JSON.stringify(storiesArgs)});
+				engine.request('chat_completions', ${JSON.stringify(chatBody('Once upon a time', 10_000, true))}, () => {});
+				setTimeout(() => { console.log(JSON.stringify({ exiting: true })); process.exit(0); }, ${delay});
+			`;
+			const child = inChild(script);
+			expect({ delay, signal: child.signal, status: child.status }).toEqual({
+				delay,
+				signal: null,
+				status: 0,
+			});
+		}
+	});
+
+	it('exits cleanly while a model is loading', () => {
+		for (const delay of [0, 5, 20]) {
+			const script = `
+				const engine = new addon.Engine();
+				engine.load(${JSON.stringify(storiesArgs)}).catch(() => {});
+				setTimeout(() => { console.log(JSON.stringify({ exiting: true })); process.exit(0); }, ${delay});
+			`;
+			const child = inChild(script);
+			expect({ delay, signal: child.signal, status: child.status }).toEqual({
+				delay,
+				signal: null,
+				status: 0,
+			});
+		}
+	});
+
+	it('exits with an uncaught exception during generation', () => {
+		const script = `
+			const engine = new addon.Engine();
+			await engine.load(${JSON.stringify(storiesArgs)});
+			engine.request('chat_completions', ${JSON.stringify(chatBody('Once upon a time', 10_000, true))}, () => {});
+			setTimeout(() => { throw new Error('uncaught'); }, 20);
+		`;
+		const child = inChild(script);
+		expect({ signal: child.signal, status: child.status }).toEqual({
+			signal: null,
+			status: 1,
+		});
+	});
+
 	it('exits cleanly with engines still loaded and requests in flight', () => {
 		const script = `
 			const engine = new addon.Engine();

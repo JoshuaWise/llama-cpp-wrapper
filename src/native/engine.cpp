@@ -219,8 +219,9 @@ struct env_data {
 
 void close_all(env_data * data);
 
-// Every live environment's engines. process.exit() skips the environments' cleanup hooks and goes straight to the
-// process's exit handlers, among them the GPU driver's, which would tear down a device that a model still uses.
+// Every live environment's engines. process.exit() skips the environments' cleanup hooks; the 'exit' listener closes
+// the engines first, and this exit handler is the fallback for exits that don't emit 'exit' (it runs before the GPU
+// driver's own exit handlers, which would tear down a device that a model still uses).
 std::mutex env_registry_mutex;
 std::set<env_data *> env_registry;
 
@@ -357,8 +358,17 @@ void start_close(Napi::Env env, const std::shared_ptr<engine_core> & core) {
     core->close_started = true;
     // refuse new loads and requests right away, not only once the close thread runs
     core->begin_close();
-    auto tsfn = close_tsfn::New(env, "llama-cpp-wrapper close", 0, 1, new close_context{core},
-                                [](Napi::Env, void *, close_context * context) { delete context; });
+    auto context = std::make_unique<close_context>(close_context{core});
+    close_tsfn tsfn;
+    try {
+        tsfn = close_tsfn::New(env, "llama-cpp-wrapper close", 0, 1, context.get(),
+                               [](Napi::Env, void *, close_context * context) { delete context; });
+        context.release();
+    } catch (const Napi::Error &) {
+        // the environment is shutting down and can't deliver a result: close synchronously instead
+        core->close();
+        return;
+    }
     try {
         core->close_thread = std::thread([core = core.get(), tsfn]() mutable {
             core->close();
@@ -456,9 +466,18 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
             }
             core->state = engine_state::loading;
         }
-        auto * context = new load_context{deferred, Napi::Persistent(info.This().As<Napi::Object>())};
-        auto tsfn = load_tsfn::New(env, "llama-cpp-wrapper load", 0, 1, context,
-                                   [](Napi::Env, void *, load_context * context) { delete context; });
+        auto context =
+            std::make_unique<load_context>(load_context{deferred, Napi::Persistent(info.This().As<Napi::Object>())});
+        load_tsfn tsfn;
+        try {
+            tsfn = load_tsfn::New(env, "llama-cpp-wrapper load", 0, 1, context.get(),
+                                  [](Napi::Env, void *, load_context * context) { delete context; });
+            context.release();
+        } catch (const Napi::Error &) {
+            std::lock_guard<std::mutex> lock(core->mutex);
+            core->state = engine_state::created;
+            throw;
+        }
         auto run = [core = core.get(), tsfn, args = std::move(args)]() mutable {
             load_result result;
             try {
@@ -513,8 +532,8 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
             return handle;
         }
 
-        auto * context =
-            new request_context{deferred, Napi::Persistent(info.This().As<Napi::Object>()), {}, {}, request};
+        auto context = std::make_unique<request_context>(
+            request_context{deferred, Napi::Persistent(info.This().As<Napi::Object>()), {}, {}, request});
         if (info[2].IsFunction()) {
             context->on_chunk = Napi::Persistent(info[2].As<Napi::Function>());
         }
@@ -523,7 +542,6 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
         {
             std::lock_guard<std::mutex> lock(core->mutex);
             if (core->state != engine_state::ready) {
-                delete context;
                 const bool closed = core->state == engine_state::closing || core->state == engine_state::closed;
                 deferred.Reject(make_error(
                     env, {503, "unavailable_error", closed ? "the engine is closed" : "the engine isn't loaded"}));
@@ -539,8 +557,9 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
                     ++it;
                 }
             }
-            auto tsfn = request_tsfn::New(env, "llama-cpp-wrapper request", 0, 1, context,
+            auto tsfn = request_tsfn::New(env, "llama-cpp-wrapper request", 0, 1, context.get(),
                                           [](Napi::Env, void *, request_context * context) { delete context; });
+            context.release();
             try {
                 request->thread = std::thread([core = core.get(), request, tsfn, handler,
                                                body = std::move(body)]() mutable {
@@ -553,7 +572,8 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
                                     request->stop = true;
                                 }
                             });
-                        if (response.stopped_early) {
+                        // closing ends a stream with an error event rather than early, so it counts regardless
+                        if (response.stopped_early || request->engine_closing) {
                             response = stopped_response(*request);
                         }
                         post_event(tsfn, std::make_unique<request_event>(request_event{true, "", std::move(response)}));
@@ -620,6 +640,12 @@ void engine_init(Napi::Env env, Napi::Object exports) {
         }
         env.SetInstanceData<env_data, forget_env>(data);
         env.AddCleanupHook([data] { close_all(data); });
+        // process.exit() and uncaught exceptions emit 'exit' before exit() runs the C++ exit handlers, among them the
+        // destructors of llama.cpp's function-local statics (e.g. the Vulkan shader cache) that a model still uses
+        Napi::Object process = env.Global().Get("process").As<Napi::Object>();
+        process.Get("on").As<Napi::Function>().Call(
+            process, {Napi::String::New(env, "exit"),
+                      Napi::Function::New(env, [data](const Napi::CallbackInfo &) { close_all(data); })});
     }
     exports.Set("Engine", engine_wrap::define(env));
 }

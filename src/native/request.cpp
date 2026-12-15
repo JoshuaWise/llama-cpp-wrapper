@@ -42,12 +42,16 @@ route_response run_route(server_routes & routes, route_handler handler, const st
             bool more = true;
             while (more) {
                 chunk.clear();
+                const bool stop_requested = should_stop();
                 more = res->next(chunk);
+                // the generator ends with no output when stopped; a stop requested after its final event doesn't count
+                if (!more) {
+                    response.stopped_early = stop_requested || (chunk.empty() && should_stop());
+                }
                 if (!chunk.empty()) {
                     on_chunk(std::move(chunk));
                 }
             }
-            response.stopped_early = should_stop();
         } else {
             response.body = std::move(res->data);
         }
