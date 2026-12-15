@@ -96,4 +96,23 @@ describe('ChatAccumulator', () => {
 		acc.add(chunk({ content: 'b' }));
 		expect(first.parts).toEqual([{ type: 'content', text: 'a' }]);
 	});
+
+	it('takes a resent tool name whole, since llama.cpp resends it as it grows', () => {
+		const acc = new ChatAccumulator();
+		acc.add(
+			chunk({
+				tool_calls: [
+					{ index: 0, id: 'a', function: { name: 'get', arguments: '' } },
+				],
+			})
+		);
+		acc.add(
+			chunk({
+				tool_calls: [
+					{ index: 0, function: { name: 'get_weather', arguments: '{}' } },
+				],
+			})
+		);
+		expect(acc.result().toolCalls[0].function.name).toBe('get_weather');
+	});
 });

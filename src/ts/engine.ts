@@ -74,10 +74,12 @@ export class Engine {
 		const accumulator = new ChatAccumulator();
 		const parser = new SseParser();
 		let streamError: LlamaCppError | null = null;
+		const streamOptions =
+			typeof body.stream_options === 'object' ? body.stream_options : null;
 		const request = {
 			...body,
 			stream: true,
-			stream_options: { include_usage: true },
+			stream_options: { ...streamOptions, include_usage: true },
 		};
 		const response = await this.run(
 			'chat_completions',
@@ -192,12 +194,20 @@ export class Engine {
 		options: RequestOptions = {}
 	): Promise<unknown> {
 		const parser = new SseParser();
+		let streamError: LlamaCppError | null = null;
 		const response = await this.run(route, body, options.signal, (text) => {
 			for (const data of parser.push(text)) {
-				if (data !== '[DONE]') options.onChunk?.(JSON.parse(data));
+				if (data === '[DONE]') continue;
+				const chunk: ChatCompletionChunk & { error?: unknown } = JSON.parse(data);
+				if (chunk.error !== undefined) {
+					streamError = errorFromJson(chunk, 500);
+					continue;
+				}
+				options.onChunk?.(chunk);
 			}
 		});
 		if (response.aborted) throw new AbortError(undefined);
+		if (streamError) throw streamError;
 		return response.body ? this.parse(response) : null;
 	}
 
@@ -258,7 +268,8 @@ export class Engine {
 			signal?.removeEventListener('abort', abort);
 		}
 		if (handler.failed) throw handler.error;
-		return { ...response, aborted };
+		// a request that finished before the signal fired keeps its result
+		return { ...response, aborted: aborted && response.status === 499 };
 	}
 
 	// Parses a non-streamed response, throwing llama.cpp's error for a non-200 status.

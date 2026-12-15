@@ -43,12 +43,23 @@ class FakeNative implements NativeEngine {
 		let cancelled = false;
 		const { chunks, response } = this.script;
 		const promise = (async () => {
+			// like the addon: a cancel counts only if it cuts the stream short
+			let stoppedEarly = false;
 			for (const chunk of chunks) {
 				await Promise.resolve();
-				if (cancelled) break;
+				if (cancelled) {
+					stoppedEarly = true;
+					break;
+				}
 				onChunk?.(chunk);
 			}
-			return cancelled ? { status: 200, body: '' } : response;
+			await Promise.resolve();
+			return stoppedEarly || (cancelled && chunks.length === 0)
+				? {
+						status: 499,
+						body: '{"error":{"code":499,"message":"the request was cancelled","type":"abort"}}',
+					}
+				: response;
 		})();
 		return {
 			promise,
@@ -103,6 +114,21 @@ describe('loadEngine', () => {
 		expect(native.loadCancelled).toBe(true);
 		reject(Object.assign(new Error('aborted'), { status: 499, type: 'abort' }));
 		await expect(loading).rejects.toBeInstanceOf(AbortError);
+	});
+
+	it('closes the native engine when the load is aborted', async () => {
+		const native = new FakeNative();
+		native.loadResult = Promise.reject(
+			Object.assign(new Error('aborted'), { status: 499, type: 'abort' })
+		);
+		await expect(
+			loadEngine(() => native, {}, AbortSignal.abort('later'))
+		).rejects.toBeInstanceOf(AbortError);
+		const controller = new AbortController();
+		const loading = loadEngine(() => native, {}, controller.signal);
+		controller.abort();
+		await expect(loading).rejects.toBeInstanceOf(AbortError);
+		expect(native.closes).toBe(1);
 	});
 
 	it('rejects at once for an already-aborted signal', async () => {
@@ -201,6 +227,64 @@ describe('Engine.chat', () => {
 		await expect(engine.chat({ messages: [] })).rejects.toBeInstanceOf(
 			ContextSizeExceededError
 		);
+	});
+
+	it('never starts a request whose signal already aborted', async () => {
+		const native = new FakeNative();
+		const engine = await engineWith(native);
+		await expect(
+			engine.chat({ messages: [] }, { signal: AbortSignal.abort() })
+		).rejects.toBeInstanceOf(AbortError);
+		expect(native.calls).toHaveLength(0);
+	});
+
+	it('keeps a result that finished before the signal fired', async () => {
+		const native = new FakeNative();
+		native.script = {
+			chunks: [delta({ content: 'done' }, 'stop')],
+			response: { status: 200, body: '' },
+		};
+		const engine = await engineWith(native);
+		const controller = new AbortController();
+		const result = await engine.chat(
+			{ messages: [] },
+			{ signal: controller.signal, onChunk: () => controller.abort() }
+		);
+		expect(result.parts).toEqual([{ type: 'content', text: 'done' }]);
+	});
+
+	it("keeps the caller's other stream options", async () => {
+		const native = new FakeNative();
+		const engine = await engineWith(native);
+		await engine.chat({
+			messages: [],
+			stream_options: { continuous_usage_stats: true },
+		});
+		expect(native.calls[0].body).toMatchObject({
+			stream: true,
+			stream_options: { continuous_usage_stats: true, include_usage: true },
+		});
+	});
+
+	it('rejects requests stopped by close()', async () => {
+		const native = new FakeNative();
+		const engine = await engineWith(native);
+		let finish: (r: { status: number; body: string }) => void = () => {};
+		native.request = (_route, _body, onChunk) => {
+			onChunk?.(delta({ content: 'partial' }));
+			return { promise: new Promise((r) => (finish = r)), cancel: () => {} };
+		};
+		const chatting = engine.chat({ messages: [] });
+		const closing = engine.close();
+		finish({
+			status: 503,
+			body: '{"error":{"code":503,"message":"the engine was closed","type":"unavailable_error"}}',
+		});
+		await expect(chatting).rejects.toMatchObject({
+			status: 503,
+			type: 'unavailable_error',
+		});
+		await closing;
 	});
 
 	it('reports an error sent mid-stream', async () => {
@@ -321,6 +405,43 @@ describe('Engine helpers', () => {
 		await expect(
 			engine.tokenize('x', { addSpecial: false, parseSpecial: false })
 		).rejects.toBeInstanceOf(LlamaCppError);
+	});
+
+	it('stream raw chunks from request(), and reject on an error sent mid-stream', async () => {
+		const native = new FakeNative();
+		const engine = await engineWith(native);
+		native.script = {
+			chunks: [delta({ content: 'a' }), 'data: [DONE]\n\n'],
+			response: { status: 200, body: '' },
+		};
+		const chunks: unknown[] = [];
+		await expect(
+			engine.request(
+				'chat_completions',
+				{ stream: true },
+				{ onChunk: (c) => chunks.push(c) }
+			)
+		).resolves.toBeNull();
+		expect(chunks).toHaveLength(1);
+
+		native.script = {
+			chunks: [
+				delta({ content: 'a' }),
+				sse({
+					error: { code: 500, message: 'parse failed', type: 'server_error' },
+				}),
+			],
+			response: { status: 200, body: '' },
+		};
+		chunks.length = 0;
+		await expect(
+			engine.request(
+				'chat_completions',
+				{ stream: true },
+				{ onChunk: (c) => chunks.push(c) }
+			)
+		).rejects.toMatchObject({ message: 'parse failed', type: 'server_error' });
+		expect(chunks).toHaveLength(1);
 	});
 
 	it('settle in-flight requests before close() resolves', async () => {

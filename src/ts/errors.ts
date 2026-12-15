@@ -37,8 +37,8 @@ export class NoGpuError extends LlamaCppError {
 export class AbortError<T = undefined> extends Error {
 	readonly partial: T;
 
-	constructor(partial: T, cause?: unknown) {
-		super('the operation was aborted', cause === undefined ? undefined : { cause });
+	constructor(partial: T) {
+		super('the operation was aborted');
 		this.name = 'AbortError';
 		this.partial = partial;
 	}

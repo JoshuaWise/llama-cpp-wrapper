@@ -22,7 +22,7 @@ describe('public API', () => {
 		});
 	});
 
-	afterAll(() => engine.close());
+	afterAll(() => engine?.close());
 
 	it('loads an engine with its metadata', () => {
 		expect(engine.meta.slots).toBe(1);

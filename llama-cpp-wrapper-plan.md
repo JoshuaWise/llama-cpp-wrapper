@@ -221,7 +221,7 @@ export interface RequestOptions {
 }
 ```
 
-- **`EngineOptions`** is `{ args: string[] }` plus optional typed sugar for the flags in the requirements (`model`, `contextSize`, `cacheTypeK`/`cacheTypeV`, `mmap`, `mlock`, `mmproj`, `parallel`, `kvUnified`, `embedding`, `pooling`, `speculative`, `ropeScaling`, `overrideKv`, `contextCheckpoints`, `checkpointMinStep`, `reasoningBudget`, `reasoningBudgetMessage`, `chatTemplateKwargs`). `options.ts` only maps each to its flag; it never interprets or validates values, because llama.cpp does. `args` are appended last, so they win.
+- **`EngineOptions`** is `{ args: string[] }` plus optional typed sugar for the flags in the requirements (`model`, `contextSize`, `cacheTypeK`/`cacheTypeV`, `loadMode` (mmap/mlock/direct I/O, llama.cpp's `--load-mode`), `mmproj`, `parallel`, `kvUnified`, `embedding`, `pooling`, `speculative`, `ropeScaling`, `overrideKv`, `contextCheckpoints`, `checkpointMinStep`, `reasoningBudget`, `reasoningBudgetMessage`, `chatTemplateKwargs`). `options.ts` only maps each to its flag; it never interprets or validates values, because llama.cpp does. `args` are appended last, so they win.
 - **`chat()`** always streams internally and accumulates the deltas (`chat-stream.ts`) into `{ id, parts, toolCalls, finishReason, usage, timings }`, where `parts` is the ordered sequence of `{ type: 'reasoning' | 'content', text }` runs as the model produced them (OAI's final message would collapse that order). If the signal aborts, it rejects with an `AbortError` whose `partial` holds everything accumulated so far.
 - **Errors.** llama.cpp's error JSON maps to `LlamaCppError { status, type, message }`, with subclasses only where a caller branches today: `ContextSizeExceededError { promptTokens, contextSize }` for `exceed_context_size_error`, and `NoGpuError` when an engine can't run entirely on a GPU. Everything else stays a plain `LlamaCppError`.
 - **Types** cover the fields the requirements use and are open (`[key: string]: unknown`) so new llama.cpp fields pass through without a release of this package.
@@ -230,7 +230,7 @@ export interface RequestOptions {
 
 | Requirement | Mechanism (no code in this package unless noted) |
 | --- | --- |
-| Context size, KV quantization, mmap/mlock, full GPU offload | `-c`, `-ctk`/`-ctv`, `--no-mmap`/`--mlock`; `-ngl all` (forced by this package) |
+| Context size, KV quantization, mmap/mlock, full GPU offload | `-c`, `-ctk`/`-ctv`, `--load-mode`; `-ngl all` (forced by this package) |
 | Metadata overrides, YaRN | `--override-kv`, `--rope-scaling yarn --rope-scale N --yarn-orig-ctx N` |
 | Chat templates, tool calls, reasoning parsing | `--jinja` (default) + `common/chat.cpp`, `common/chat-peg-parser.cpp`, `common/parsers/*` |
 | Thinking on/off, effort, preservation | `-rea on|off`, `--reasoning-effort`, `--reasoning-preserve`, `chat_template_kwargs` per request |

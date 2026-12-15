@@ -37,7 +37,8 @@ export class ChatAccumulator {
 					arguments: '',
 				};
 				if (fragment.id) call.id = fragment.id;
-				if (fragment.function?.name) call.name += fragment.function.name;
+				// llama.cpp resends the whole name whenever it grows
+				if (fragment.function?.name) call.name = fragment.function.name;
 				if (fragment.function?.arguments)
 					call.arguments += fragment.function.arguments;
 				this.toolCalls.set(fragment.index, call);
