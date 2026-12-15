@@ -1,8 +1,28 @@
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 84c4138..33df23b 100644
+index 84c4138..71fc35b 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -1297,6 +1297,22 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
+@@ -932,14 +932,17 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
+         // export_graph_ops loads only metadata
+         ctx_arg.ex == LLAMA_EXAMPLE_EXPORT_GRAPH_OPS;
+ 
+-    if (!skip_model_download) {
++    // options that print something and exit need no model
++    const bool print_and_exit = params.usage || params.completion || params.version || params.cache_list || params.list_devices;
++
++    if (!skip_model_download && !print_and_exit) {
+         // handle model and download
+         common_models_handler handler = common_models_handler_init(params, ctx_arg.ex);
+         common_models_handler_apply(handler, params);
+ 
+         // model is required (except for server)
+         // TODO @ngxson : maybe show a list of available models in CLI in this case
+-        bool can_skip_model = params.usage || params.completion || !params.server_base.empty();
++        bool can_skip_model = !params.server_base.empty();
+         if (!can_skip_model && params.model.path.empty()) {
+             throw std::invalid_argument("error: --model or -hf is required\n");
+         }
+@@ -1297,6 +1300,22 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
              common_params_print_completion(ctx_arg);
              exit(0);
          }
@@ -25,7 +45,7 @@ index 84c4138..33df23b 100644
          params.lr.init();
      } catch (const std::invalid_argument & ex) {
          fprintf(stderr, "%s\n", ex.what());
-@@ -1310,6 +1326,37 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
+@@ -1310,6 +1329,37 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
      return true;
  }
  
@@ -63,7 +83,7 @@ index 84c4138..33df23b 100644
  static std::string list_builtin_chat_templates() {
      std::vector<const char *> supported_tmpl;
      int32_t res = llama_chat_builtin_templates(nullptr, 0);
-@@ -1441,21 +1488,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -1441,21 +1491,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      add_opt(common_arg(
          {"--version"},
          "show version and build info",
@@ -89,7 +109,7 @@ index 84c4138..33df23b 100644
          }
      ));
      add_opt(common_arg(
-@@ -2732,9 +2773,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -2732,9 +2776,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
      add_opt(common_arg(
          {"--list-devices"},
          "print list of available devices and exit",
@@ -131,3 +151,47 @@ index 84b507d..5acfa66 100644
      bool use_color         = false; // use color to distinguish generations and inputs
      bool special           = false; // enable special token output
      bool interactive       = false; // interactive mode
+diff --git a/tests/test-arg-parser.cpp b/tests/test-arg-parser.cpp
+index 36624ba..73a73e6 100644
+--- a/tests/test-arg-parser.cpp
++++ b/tests/test-arg-parser.cpp
+@@ -196,6 +196,39 @@ static void test(void) {
+     argv = {"binary_name", "-sm", "hello"};
+     assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+ 
++    printf("test-arg-parser: test non-exiting parse\n\n");
++
++    // options that print something and exit are errors, and need no model
++    for (const std::string flag : {"--help", "--version", "--list-devices", "--cache-list", "--completion-bash"}) {
++        common_params p;
++        std::string error;
++        argv = {"binary_name", flag};
++        assert(false == common_params_parse_no_exit(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_CLI, error));
++        assert(error.find(flag) != std::string::npos);
++    }
++
++    {
++        common_params p;
++        std::string error;
++
++        // invalid value
++        argv = {"binary_name", "-m", "model.gguf", "-c", "hello"};
++        assert(false == common_params_parse_no_exit(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER, error));
++        assert(!error.empty());
++
++        // out of range: common_params_parse exits for exceptions other than std::invalid_argument
++        error.clear();
++        argv = {"binary_name", "-m", "model.gguf", "-c", "99999999999999999999"};
++        assert(false == common_params_parse_no_exit(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER, error));
++        assert(!error.empty());
++
++        error.clear();
++        argv = {"binary_name", "-m", "model.gguf", "-c", "1234"};
++        assert(true == common_params_parse_no_exit(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER, error));
++        assert(error.empty());
++        assert(p.n_ctx == 1234);
++    }
++
+     {
+         common_params penalty_params;
+         assert(penalty_params.sampling.penalty_last_n == 64);
