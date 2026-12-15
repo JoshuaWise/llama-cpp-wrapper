@@ -45,7 +45,7 @@
         "clang-format": "clang-format -i src/native/*.cpp src/native/*.h",
         "pretest": "tsc",
         "test": "jest",
-        "test:stress": "tsc && jest --runInBand --testPathIgnorePatterns /node_modules/ -- test/stress",
+        "test:stress": "tsc && node --expose-gc node_modules/jest/bin/jest.js --runInBand --testPathIgnorePatterns /node_modules/ -- test/stress",
         "test:acceptance": "tsc && jest --runInBand --testPathIgnorePatterns /node_modules/ -- test/acceptance",
         "test:asan": "tsc && node scripts/test-sanitized.mjs address",
         "test:tsan": "tsc && node scripts/test-sanitized.mjs thread",
