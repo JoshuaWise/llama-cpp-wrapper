@@ -69,10 +69,24 @@ async function fetchModel(dir, model) {
 	fs.renameSync(tmp, dest);
 }
 
-// Downloads the test models into $LLAMA_CPP_WRAPPER_TEST_MODELS (default: test/models), skipping verified files.
+// Downloads the test models (or only those whose file names are given) into $LLAMA_CPP_WRAPPER_TEST_MODELS (default:
+// test/models), skipping verified files.
+const names = process.argv.slice(2);
+const unknown = names.filter(
+	(name) => !MODELS.some((m) => path.basename(m.file) === name)
+);
+if (unknown.length) {
+	console.error(
+		`unknown test models: ${unknown.join(', ')} (known: ${MODELS.map((m) => path.basename(m.file)).join(', ')})`
+	);
+	process.exit(2);
+}
 const dir = process.env.LLAMA_CPP_WRAPPER_TEST_MODELS
 	? path.resolve(process.env.LLAMA_CPP_WRAPPER_TEST_MODELS)
 	: path.join(import.meta.dirname, '..', 'test', 'models');
 fs.mkdirSync(dir, { recursive: true });
-for (const model of MODELS) await fetchModel(dir, model);
+for (const model of MODELS) {
+	if (!names.length || names.includes(path.basename(model.file)))
+		await fetchModel(dir, model);
+}
 console.log(`test models ready in ${dir}`);
