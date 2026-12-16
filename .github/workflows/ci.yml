@@ -112,5 +112,5 @@ jobs:
           node-version: 24
       - run: npm ci
       # one GPU architecture keeps the build affordable; the from-source path is what's checked
-      - run: npm run build:native -- --cuda -DCMAKE_CUDA_ARCHITECTURES=89
+      - run: npm run build:native -- --cuda -DCMAKE_CUDA_ARCHITECTURES=89-real
       - run: test -f prebuilds/linux-x64/libggml-cuda.so

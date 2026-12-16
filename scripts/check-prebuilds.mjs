@@ -200,7 +200,8 @@ function checkPlatform(platform, spec) {
 // Checks that every supported platform's prebuilt directory is present, complete, self-contained, and runs on the
 // oldest supported systems, and that there's nothing else to publish, before publishing.
 for (const [platform, spec] of Object.entries(PLATFORMS)) checkPlatform(platform, spec);
-for (const entry of fs.readdirSync(path.join(root, 'prebuilds'))) {
+const prebuilds = path.join(root, 'prebuilds');
+for (const entry of fs.existsSync(prebuilds) ? fs.readdirSync(prebuilds) : []) {
 	if (!(entry in PLATFORMS))
 		problems.push(`prebuilds/${entry} isn't a published platform`);
 }

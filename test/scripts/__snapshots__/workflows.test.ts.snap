@@ -1,0 +1,681 @@
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
+
+exports[`GitHub workflows ci.yml parses strictly, its jobs are complete, and it's unchanged 1`] = `
+{
+  "env": {
+    "VULKAN_HEADERS": "v1.4.371",
+  },
+  "jobs": {
+    "build": {
+      "runs-on": "\${{ matrix.os }}",
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "submodules": true,
+          },
+        },
+        {
+          "uses": "actions/setup-node@v4",
+          "with": {
+            "node-version": 24,
+          },
+        },
+        {
+          "if": "runner.os == 'Linux'",
+          "name": "Install Linux build dependencies",
+          "run": "sudo apt-get update
+# Vulkan headers and loader for the build (ggml builds its own shader compiler); Mesa's software Vulkan device
+# (lavapipe) for the tests; ffmpeg for the video test
+sudo apt-get install -y cmake ninja-build libvulkan-dev mesa-vulkan-drivers clang-format ffmpeg
+git clone --depth=1 --branch "$VULKAN_HEADERS" https://github.com/KhronosGroup/Vulkan-Headers /tmp/vulkan-headers
+cmake -S /tmp/vulkan-headers -B /tmp/vulkan-headers/build -DCMAKE_INSTALL_PREFIX=/usr/local
+sudo cmake --install /tmp/vulkan-headers/build
+",
+        },
+        {
+          "if": "runner.os == 'macOS'",
+          "name": "Install macOS build dependencies",
+          "run": "brew install ninja ffmpeg",
+        },
+        {
+          "run": "npm ci",
+        },
+        {
+          "run": "npm run build:native -- --server",
+        },
+        {
+          "if": "runner.os == 'Linux'",
+          "name": "Check the build used the pinned Vulkan headers",
+          "run": "deps=$(ninja -C build/\${{ matrix.platform }} -t deps)
+echo "$deps" | grep -q '/usr/local/include/vulkan/vulkan_core.h'
+if echo "$deps" | grep -q '/usr/include/vulkan/vulkan_core.h'; then exit 1; fi
+",
+        },
+        {
+          "uses": "actions/cache@v4",
+          "with": {
+            "key": "test-models-\${{ hashFiles('scripts/fetch-test-models.mjs') }}",
+            "path": "test/models",
+          },
+        },
+        {
+          "run": "npm run fetch-test-models",
+        },
+        {
+          "env": {
+            "GGML_VK_VISIBLE_DEVICES": "\${{ runner.os == 'Linux' && '0' || '' }}",
+            "LLAMA_CPP_WRAPPER_REQUIRE_FFMPEG": "1",
+          },
+          "name": "Test",
+          "run": "npm test -- --runInBand",
+        },
+        {
+          "if": "runner.os == 'Linux'",
+          "name": "Check formatting",
+          "run": "npx prettier --check "src/ts/**" "test/**" "scripts/**"
+clang-format --dry-run --Werror src/native/*.cpp src/native/*.h
+",
+        },
+        {
+          "uses": "actions/upload-artifact@v4",
+          "with": {
+            "name": "prebuilds-\${{ matrix.platform }}",
+            "path": "prebuilds/\${{ matrix.platform }}",
+          },
+        },
+      ],
+      "strategy": {
+        "fail-fast": false,
+        "matrix": {
+          "include": [
+            {
+              "os": "macos-15",
+              "platform": "darwin-arm64",
+            },
+            {
+              "os": "ubuntu-24.04",
+              "platform": "linux-x64",
+            },
+          ],
+        },
+      },
+      "timeout-minutes": 180,
+    },
+    "cuda": {
+      "container": "nvidia/cuda:12.8.1-devel-ubuntu24.04",
+      "env": {
+        "DEBIAN_FRONTEND": "noninteractive",
+      },
+      "if": "github.event_name != 'pull_request'",
+      "runs-on": "ubuntu-24.04",
+      "steps": [
+        {
+          "run": "apt-get update
+apt-get install -y build-essential git ca-certificates curl xz-utils python3 cmake ninja-build libvulkan-dev
+",
+        },
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "submodules": true,
+          },
+        },
+        {
+          "uses": "actions/setup-node@v4",
+          "with": {
+            "node-version": 24,
+          },
+        },
+        {
+          "run": "npm ci",
+        },
+        {
+          "run": "npm run build:native -- --cuda -DCMAKE_CUDA_ARCHITECTURES=89-real",
+        },
+        {
+          "run": "test -f prebuilds/linux-x64/libggml-cuda.so",
+        },
+      ],
+      "timeout-minutes": 240,
+    },
+  },
+  "name": "CI",
+  "on": {
+    "pull_request": null,
+    "push": {
+      "branches": [
+        "main",
+      ],
+    },
+    "workflow_dispatch": null,
+  },
+  "permissions": {
+    "contents": "read",
+  },
+}
+`;
+
+exports[`GitHub workflows release.yml parses strictly, its jobs are complete, and it's unchanged 1`] = `
+{
+  "env": {
+    "VULKAN_HEADERS": "v1.4.371",
+  },
+  "jobs": {
+    "build": {
+      "container": "\${{ matrix.container }}",
+      "needs": "version",
+      "runs-on": "\${{ matrix.os }}",
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "submodules": true,
+          },
+        },
+        {
+          "uses": "actions/setup-node@v4",
+          "with": {
+            "node-version": 24,
+          },
+        },
+        {
+          "if": "runner.os == 'Linux'",
+          "name": "Install Linux build dependencies",
+          "run": "# Vulkan headers and loader for the build; Mesa's software Vulkan device (lavapipe) for the tests
+dnf install -y vulkan-loader-devel mesa-vulkan-drivers
+pipx install cmake
+pipx install ninja
+git clone --depth=1 --branch "$VULKAN_HEADERS" https://github.com/KhronosGroup/Vulkan-Headers /tmp/vulkan-headers
+cmake -S /tmp/vulkan-headers -B /tmp/vulkan-headers/build -DCMAKE_INSTALL_PREFIX=/usr/local
+cmake --install /tmp/vulkan-headers/build
+",
+        },
+        {
+          "if": "runner.os == 'macOS'",
+          "name": "Install macOS build dependencies",
+          "run": "brew install ninja ffmpeg",
+        },
+        {
+          "run": "npm ci",
+        },
+        {
+          "run": "npm run build:native -- --server",
+        },
+        {
+          "if": "runner.os == 'Linux'",
+          "name": "Check the build used the pinned Vulkan headers",
+          "run": "deps=$(ninja -C build/\${{ matrix.platform }} -t deps)
+echo "$deps" | grep -q '/usr/local/include/vulkan/vulkan_core.h'
+if echo "$deps" | grep -q '/usr/include/vulkan/vulkan_core.h'; then exit 1; fi
+",
+        },
+        {
+          "name": "Fetch test models",
+          "run": "node scripts/fetch-test-models.mjs",
+        },
+        {
+          "env": {
+            "GGML_VK_VISIBLE_DEVICES": "\${{ runner.os == 'Linux' && '0' || '' }}",
+          },
+          "name": "Test",
+          "run": "npm test -- --runInBand",
+        },
+        {
+          "env": {
+            "GGML_VK_VISIBLE_DEVICES": "\${{ runner.os == 'Linux' && '0' || '' }}",
+          },
+          "name": "Packaging smoke test",
+          "run": "node scripts/smoke-test.mjs test/models/stories15M-q4_0.gguf",
+        },
+        {
+          "uses": "actions/upload-artifact@v4",
+          "with": {
+            "if-no-files-found": "error",
+            "name": "prebuilds-\${{ matrix.platform }}",
+            "path": "prebuilds/\${{ matrix.platform }}",
+          },
+        },
+      ],
+      "strategy": {
+        "fail-fast": true,
+        "matrix": {
+          "include": [
+            {
+              "os": "macos-15",
+              "platform": "darwin-arm64",
+            },
+            {
+              "container": "quay.io/pypa/manylinux_2_28_x86_64",
+              "os": "ubuntu-24.04",
+              "platform": "linux-x64",
+            },
+            {
+              "container": "quay.io/pypa/manylinux_2_28_aarch64",
+              "os": "ubuntu-24.04-arm",
+              "platform": "linux-arm64",
+            },
+          ],
+        },
+      },
+    },
+    "no-vulkan": {
+      "needs": "build",
+      "runs-on": "ubuntu-24.04",
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+        },
+        {
+          "uses": "actions/setup-node@v4",
+          "with": {
+            "node-version": 24,
+          },
+        },
+        {
+          "uses": "actions/download-artifact@v4",
+          "with": {
+            "name": "prebuilds-linux-x64",
+            "path": "prebuilds/linux-x64",
+          },
+        },
+        {
+          "run": "node scripts/fetch-test-models.mjs stories15M-q4_0.gguf",
+        },
+        {
+          "name": "Load in a container without Vulkan",
+          "run": "docker run --rm -v "$PWD:/pkg:ro" -w /pkg node:24-bookworm-slim node -e '
+  const m = { exports: {} };
+  process.dlopen(m, "/pkg/prebuilds/linux-x64/llama-cpp-wrapper.node");
+  const engine = new m.exports.Engine();
+  engine.load(["-m", "/pkg/test/models/stories15M-q4_0.gguf"]).then(
+    () => { console.error("loaded without a GPU"); process.exit(1); },
+    async (err) => {
+      await engine.close();
+      if (err.type !== "no_gpu_error" || !/libggml-vulkan.*libvulkan/.test(err.message)) {
+        console.error(err); process.exit(1);
+      }
+      console.log(err.message);
+    });'
+",
+        },
+      ],
+    },
+    "publish": {
+      "needs": [
+        "build",
+        "no-vulkan",
+      ],
+      "permissions": {
+        "contents": "read",
+        "id-token": "write",
+      },
+      "runs-on": "ubuntu-24.04",
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "submodules": true,
+          },
+        },
+        {
+          "uses": "actions/setup-node@v4",
+          "with": {
+            "node-version": 24,
+            "registry-url": "https://registry.npmjs.org",
+          },
+        },
+        {
+          "run": "sudo apt-get update && sudo apt-get install -y llvm mesa-vulkan-drivers libvulkan1",
+        },
+        {
+          "uses": "actions/download-artifact@v4",
+          "with": {
+            "path": "artifacts",
+            "pattern": "prebuilds-*",
+          },
+        },
+        {
+          "name": "Assemble prebuilds",
+          "run": "for dir in artifacts/prebuilds-*; do
+  mkdir -p prebuilds
+  cp -r "$dir" "prebuilds/\${dir#artifacts/prebuilds-}"
+done
+",
+        },
+        {
+          "run": "npm ci",
+        },
+        {
+          "run": "node scripts/third-party-licenses.mjs && git diff --exit-code THIRD_PARTY_LICENSES",
+        },
+        {
+          "run": "node scripts/check-prebuilds.mjs",
+        },
+        {
+          "run": "node scripts/fetch-test-models.mjs stories15M-q4_0.gguf",
+        },
+        {
+          "env": {
+            "GGML_VK_VISIBLE_DEVICES": "0",
+          },
+          "name": "Packaging smoke test",
+          "run": "node scripts/smoke-test.mjs test/models/stories15M-q4_0.gguf",
+        },
+        {
+          "name": "Report the package size",
+          "run": "npm pack --dry-run --json | node -e '
+  const [p] = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+  console.log(\`tarball \${(p.size / 2 ** 20).toFixed(1)} MiB, unpacked \${(p.unpackedSize / 2 ** 20).toFixed(1)} MiB\`);
+  for (const dir of ["darwin-arm64", "linux-x64", "linux-arm64"]) {
+    const size = p.files.filter((f) => f.path.startsWith(\`prebuilds/\${dir}/\`)).reduce((s, f) => s + f.size, 0);
+    console.log(\`  \${dir}: \${(size / 2 ** 20).toFixed(1)} MiB\`);
+  }'
+",
+        },
+        {
+          "env": {
+            "NODE_AUTH_TOKEN": "\${{ secrets.NPM_TOKEN }}",
+          },
+          "if": "startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish)",
+          "name": "Publish",
+          "run": "# a pre-release version (e.g. 1.2.0-beta.1) mustn't become \`latest\`
+case "$(node -p 'require("./package.json").version')" in
+  *-*) npm publish --provenance --access public --tag next ;;
+  *) npm publish --provenance --access public ;;
+esac
+",
+        },
+      ],
+    },
+    "version": {
+      "runs-on": "ubuntu-24.04",
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+        },
+        {
+          "if": "startsWith(github.ref, 'refs/tags/v')",
+          "name": "Check the tag matches package.json",
+          "run": "test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"",
+        },
+      ],
+    },
+  },
+  "name": "Release",
+  "on": {
+    "push": {
+      "tags": [
+        "v*",
+      ],
+    },
+    "workflow_dispatch": {
+      "inputs": {
+        "publish": {
+          "default": false,
+          "description": "Publish to npm",
+          "type": "boolean",
+        },
+      },
+    },
+  },
+  "permissions": {
+    "contents": "read",
+  },
+}
+`;
+
+exports[`GitHub workflows upstream.yml parses strictly, its jobs are complete, and it's unchanged 1`] = `
+{
+  "defaults": {
+    "run": {
+      "shell": "bash",
+    },
+  },
+  "env": {
+    "VULKAN_HEADERS": "v1.4.371",
+  },
+  "jobs": {
+    "master": {
+      "concurrency": "upstream-master",
+      "permissions": {
+        "contents": "read",
+        "issues": "write",
+      },
+      "runs-on": "ubuntu-24.04",
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "submodules": true,
+          },
+        },
+        {
+          "uses": "actions/setup-node@v4",
+          "with": {
+            "node-version": 24,
+          },
+        },
+        {
+          "name": "Install build dependencies",
+          "run": "sudo apt-get update
+sudo apt-get install -y cmake ninja-build libvulkan-dev mesa-vulkan-drivers ffmpeg
+git clone --depth=1 --branch "$VULKAN_HEADERS" https://github.com/KhronosGroup/Vulkan-Headers /tmp/vulkan-headers
+cmake -S /tmp/vulkan-headers -B /tmp/vulkan-headers/build -DCMAKE_INSTALL_PREFIX=/usr/local
+sudo cmake --install /tmp/vulkan-headers/build
+",
+        },
+        {
+          "name": "Move llama.cpp to master",
+          "run": "git -C deps/llama.cpp fetch --depth=1 origin master
+git -C deps/llama.cpp checkout FETCH_HEAD
+",
+        },
+        {
+          "run": "npm ci",
+        },
+        {
+          "run": "node scripts/fetch-test-models.mjs",
+        },
+        {
+          "id": "build",
+          "run": "npm run build:native -- --unpinned --server",
+        },
+        {
+          "env": {
+            "GGML_VK_VISIBLE_DEVICES": "0",
+            "LLAMA_CPP_WRAPPER_REQUIRE_FFMPEG": "1",
+          },
+          "id": "test",
+          "run": "npm test -- --runInBand",
+        },
+        {
+          "env": {
+            "GH_TOKEN": "\${{ github.token }}",
+            "RUN_URL": "\${{ github.server_url }}/\${{ github.repository }}/actions/runs/\${{ github.run_id }}",
+          },
+          "if": "failure() && (steps.build.outcome == 'failure' || steps.test.outcome == 'failure')",
+          "name": "Report the breakage",
+          "run": "gh label create upstream-break --color B60205 --force
+issue=$(gh issue list --label upstream-break --state open --json number --jq '.[0].number')
+if [ -n "$issue" ]; then
+  gh issue comment "$issue" --body "Still failing: $RUN_URL"
+else
+  gh issue create --label upstream-break --title "llama.cpp master breaks the build or tests" \\
+    --body "The nightly build against llama.cpp master failed: $RUN_URL"
+fi
+",
+        },
+        {
+          "env": {
+            "GH_TOKEN": "\${{ github.token }}",
+            "RUN_URL": "\${{ github.server_url }}/\${{ github.repository }}/actions/runs/\${{ github.run_id }}",
+          },
+          "if": "success()",
+          "name": "Close the breakage report",
+          "run": "for issue in $(gh issue list --label upstream-break --state open --json number --jq '.[].number'); do
+  gh issue close "$issue" --comment "Passing again: $RUN_URL"
+done
+",
+        },
+      ],
+    },
+    "release": {
+      "concurrency": "upstream-release",
+      "env": {
+        "BOT": "github-actions",
+        "BRANCH": "bump/llama-cpp",
+      },
+      "permissions": {
+        "actions": "write",
+        "contents": "write",
+        "issues": "write",
+        "pull-requests": "write",
+      },
+      "runs-on": "ubuntu-24.04",
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+          "with": {
+            "fetch-depth": 0,
+          },
+        },
+        {
+          "uses": "actions/setup-node@v4",
+          "with": {
+            "node-version": 24,
+          },
+        },
+        {
+          "env": {
+            "GH_TOKEN": "\${{ github.token }}",
+          },
+          "id": "latest",
+          "name": "Find the latest llama.cpp release",
+          "run": "tags=$(git ls-remote --tags --refs https://github.com/ggml-org/llama.cpp 'b*')
+latest=$(sed 's|.*refs/tags/||' <<< "$tags" | { grep -E '^b[0-9]+$' || true; } | sort -V | tail -1)
+if [ -z "$latest" ]; then echo "::error::llama.cpp has no release tags"; exit 1; fi
+current=$(node -p 'require("./package.json").llamaCppTag')
+title="Bump llama.cpp to $latest"
+echo "tag=$latest" >> "$GITHUB_OUTPUT"
+# this repository's pull requests from the branch (not a fork's of the same name)
+prs() { gh pr list --head "$BRANCH" --state "$1" --json title,isCrossRepository \\
+  --jq '.[] | select(.isCrossRepository | not) | .title'; }
+open=$(prs open)
+closed=$(prs closed)
+# commits someone else pushed to the branch of an open pull request (a stale branch is replaced)
+others=""
+if [ -n "$open" ] && git rev-parse -q --verify "origin/$BRANCH" > /dev/null; then
+  others=$(git log "origin/main..origin/$BRANCH" --format=%an | { grep -vx "$BOT" || true; } | sort -u)
+fi
+if [ "$latest" = "$current" ]; then
+  echo "already at $latest"
+  # a bump made some other way leaves the bot's pull request proposing an older tag
+  stale=$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository \\
+    --jq '.[] | select(.isCrossRepository | not) | .number')
+  for pr in $stale; do
+    gh pr close "$pr" --comment "llama.cpp is at $latest already."
+  done
+  for issue in $(gh issue list --label bump-failed --state open --json number --jq '.[].number'); do
+    gh issue close "$issue" --comment "llama.cpp is at $latest now."
+  done
+elif grep -qxF "$title" <<< "$open"; then
+  echo "the open pull request proposes $latest already"
+elif grep -qxF "$title" <<< "$closed"; then
+  echo "::notice::a pull request for $latest was closed without merging; skipping it"
+elif [ -n "$others" ]; then
+  echo "::notice::$BRANCH has commits by others ($(tr '\\n' ' ' <<< "$others")); not replacing it with $latest"
+else
+  echo "newer=true" >> "$GITHUB_OUTPUT"
+fi
+",
+        },
+        {
+          "if": "steps.latest.outputs.newer == 'true'",
+          "name": "Install build dependencies",
+          "run": "sudo apt-get update
+sudo apt-get install -y cmake ninja-build libvulkan-dev mesa-vulkan-drivers ffmpeg
+git clone --depth=1 --branch "$VULKAN_HEADERS" https://github.com/KhronosGroup/Vulkan-Headers /tmp/vulkan-headers
+cmake -S /tmp/vulkan-headers -B /tmp/vulkan-headers/build -DCMAKE_INSTALL_PREFIX=/usr/local
+sudo cmake --install /tmp/vulkan-headers/build
+",
+        },
+        {
+          "if": "steps.latest.outputs.newer == 'true'",
+          "run": "git submodule update --init --depth=1",
+        },
+        {
+          "if": "steps.latest.outputs.newer == 'true'",
+          "run": "npm ci",
+        },
+        {
+          "env": {
+            "GGML_VK_VISIBLE_DEVICES": "0",
+            "LLAMA_CPP_WRAPPER_REQUIRE_FFMPEG": "1",
+          },
+          "id": "bump",
+          "if": "steps.latest.outputs.newer == 'true'",
+          "run": "node scripts/bump-llama-cpp.mjs \${{ steps.latest.outputs.tag }}",
+        },
+        {
+          "env": {
+            "GH_TOKEN": "\${{ github.token }}",
+            "RUN_URL": "\${{ github.server_url }}/\${{ github.repository }}/actions/runs/\${{ github.run_id }}",
+            "TAG": "\${{ steps.latest.outputs.tag }}",
+          },
+          "if": "steps.latest.outputs.newer == 'true'",
+          "name": "Open or update the pull request",
+          "run": "git config user.name "$BOT"
+git config user.email github-actions@users.noreply.github.com
+git checkout -B "$BRANCH"
+git add deps/llama.cpp package.json THIRD_PARTY_LICENSES
+git commit -m "Bump llama.cpp to $TAG"
+# replaces only the branch the first step checked: a push made to it since (the build takes a while) fails this
+git push --force-with-lease="$BRANCH:$(git rev-parse -q --verify "origin/$BRANCH" || true)" origin "$BRANCH"
+title="Bump llama.cpp to $TAG"
+body="Moves deps/llama.cpp to $TAG; the Linux build and tests passed."
+pr=$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository \\
+  --jq '.[] | select(.isCrossRepository | not) | .number' | head -1)
+if [ -n "$pr" ]; then
+  gh pr edit "$pr" --title "$title" --body "$body"
+else
+  gh pr create --head "$BRANCH" --title "$title" --body "$body"
+fi
+gh workflow run ci.yml --ref "$BRANCH"
+for issue in $(gh issue list --label bump-failed --state open --json number --jq '.[].number'); do
+  gh issue close "$issue" --comment "Bumping to $TAG worked: $RUN_URL"
+done
+",
+        },
+        {
+          "env": {
+            "GH_TOKEN": "\${{ github.token }}",
+            "RUN_URL": "\${{ github.server_url }}/\${{ github.repository }}/actions/runs/\${{ github.run_id }}",
+            "TAG": "\${{ steps.latest.outputs.tag }}",
+          },
+          "if": "failure() && steps.bump.outcome == 'failure'",
+          "name": "Report the failed bump",
+          "run": "gh label create bump-failed --color B60205 --force
+issue=$(gh issue list --label bump-failed --state open --json number --jq '.[0].number')
+if [ -n "$issue" ]; then
+  gh issue comment "$issue" --body "Bumping to $TAG failed: $RUN_URL"
+else
+  gh issue create --label bump-failed --title "Bumping llama.cpp failed" \\
+    --body "Bumping to $TAG failed (a patch needs updating or deleting, or the build or tests broke): $RUN_URL"
+fi
+",
+        },
+      ],
+    },
+  },
+  "name": "Upstream",
+  "on": {
+    "schedule": [
+      {
+        "cron": "0 6 * * *",
+      },
+    ],
+    "workflow_dispatch": null,
+  },
+}
+`;
