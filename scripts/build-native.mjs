@@ -214,8 +214,10 @@ function llamaBuild(unpinned) {
 			}
 		).stdout.trim();
 	if (!tagCommit()) {
-		// a shallow submodule checkout fetches the pinned commit without its tag
-		run('git', ['-C', llamaDir, 'fetch', '--depth=1', 'origin', 'tag', tag]);
+		// a shallow submodule checkout fetches the pinned commit without its tag (--depth would make a full one shallow)
+		const depth =
+			git('rev-parse', '--is-shallow-repository') === 'true' ? ['--depth=1'] : [];
+		run('git', ['-C', llamaDir, 'fetch', ...depth, 'origin', 'tag', tag]);
 	}
 	const head = git('rev-parse', 'HEAD');
 	if (tagCommit() !== head) {

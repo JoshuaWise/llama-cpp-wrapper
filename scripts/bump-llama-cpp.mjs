@@ -40,7 +40,9 @@ if (patchState(llamaDir, patches).applied < 0) {
 }
 git('checkout', '--', '.');
 git('clean', '-fdq');
-run('git', ['-C', llamaDir, 'fetch', '--depth=1', 'origin', 'tag', tag]);
+// shallowly only into a shallow checkout: --depth would make a full one shallow
+const depth = git('rev-parse', '--is-shallow-repository') === 'true' ? ['--depth=1'] : [];
+run('git', ['-C', llamaDir, 'fetch', ...depth, 'origin', 'tag', tag]);
 git('checkout', '-q', tag);
 
 // the build applies every patch, so each one must either apply or be deleted first

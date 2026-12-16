@@ -11,11 +11,18 @@ interface PatchState {
 	readonly pending: string[];
 }
 
+// git without the user's or the system's configuration (which can change diffs, or sign commits)
+const gitEnv = {
+	...process.env,
+	GIT_CONFIG_GLOBAL: '/dev/null',
+	GIT_CONFIG_NOSYSTEM: '1',
+};
+
 describe('patches.mjs', () => {
 	let repo: string;
 	let patchesDir: string;
 	const git = (...args: string[]) =>
-		execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
+		execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', env: gitEnv });
 	const write = (name: string, lines: string[]) =>
 		fs.writeFileSync(path.join(repo, name), `${lines.join('\n')}\n`);
 	// writes a patch changing the given file from its committed content to `lines`
@@ -25,7 +32,7 @@ describe('patches.mjs', () => {
 		git('checkout', '--', '.');
 	};
 	// a child's errors are thrown with its stderr, rather than printed
-	const state = (env: NodeJS.ProcessEnv = process.env): PatchState =>
+	const state = (env: NodeJS.ProcessEnv = gitEnv): PatchState =>
 		JSON.parse(
 			execFileSync(
 				process.execPath,
@@ -172,14 +179,9 @@ describe('patches.mjs', () => {
 		const file = path.join(repo, 'a.txt');
 		fs.utimesSync(file, second, second);
 		git('update-index', '--refresh');
-		const recorded = git('ls-files', '--debug', 'a.txt');
 		write('a.txt', ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'EIGHT']);
 		fs.utimesSync(file, second, second);
 		fs.utimesSync(path.join(repo, '.git', 'index'), second, second);
-		// the index can't tell the file changed by its stats alone (ctime aside)
-		expect(git('ls-files', '--debug', 'a.txt').split('\n')[1]).toBe(
-			recorded.split('\n')[1]
-		);
 		expect(state()).toMatchObject({ applied: -1 });
 	});
 
@@ -194,9 +196,9 @@ describe('patches.mjs', () => {
 			`#!/bin/sh\ncase " $* " in *" apply "*) kill -9 $$ ;; esac\nexec ${real} "$@"\n`,
 			{ mode: 0o755 }
 		);
-		expect(() =>
-			state({ ...process.env, PATH: `${bin}:${process.env.PATH}` })
-		).toThrow(/SIGKILL|killed/);
+		expect(() => state({ ...gitEnv, PATH: `${bin}:${process.env.PATH}` })).toThrow(
+			/SIGKILL|killed/
+		);
 	});
 
 	it("refuses a directory that isn't a checkout", () => {

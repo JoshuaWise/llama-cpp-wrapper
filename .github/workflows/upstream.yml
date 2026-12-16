@@ -122,6 +122,12 @@ jobs:
           fi
           if [ "$latest" = "$current" ]; then
             echo "already at $latest"
+            # a bump made some other way leaves the bot's pull request proposing an older tag
+            stale=$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository \
+              --jq '.[] | select(.isCrossRepository | not) | .number')
+            for pr in $stale; do
+              gh pr close "$pr" --comment "llama.cpp is at $latest already."
+            done
             for issue in $(gh issue list --label bump-failed --state open --json number --jq '.[].number'); do
               gh issue close "$issue" --comment "llama.cpp is at $latest now."
             done
@@ -164,7 +170,8 @@ jobs:
           git checkout -B "$BRANCH"
           git add deps/llama.cpp package.json THIRD_PARTY_LICENSES
           git commit -m "Bump llama.cpp to $TAG"
-          git push --force origin "$BRANCH"
+          # replaces only the branch the first step checked: a push made to it since (the build takes a while) fails this
+          git push --force-with-lease="$BRANCH:$(git rev-parse -q --verify "origin/$BRANCH" || true)" origin "$BRANCH"
           title="Bump llama.cpp to $TAG"
           body="Moves deps/llama.cpp to $TAG; the Linux build and tests passed."
           pr=$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository \
