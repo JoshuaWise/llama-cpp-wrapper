@@ -538,67 +538,76 @@ describe('concurrent projector loads (SmolVLM)', () => {
 });
 
 describe('two models on one GPU', () => {
-	it('load and process a prompt while the other processes prompts', async () => {
+	it('process a first prompt while the other processes a prompt', async () => {
 		// the second model's first prompt compiles matrix-multiplication pipelines the first model hasn't used, while the
-		// first keeps choosing among its own for prompts (single-token decoding uses other kernels); TSan sees any device
-		// state those compilations rewrite
+		// first chooses among its own for each batch of its prompt (single-token decoding uses other kernels); TSan sees
+		// any device state those compilations rewrite
 		const busy = await loadEngine({
 			model: models.qwen3,
 			contextSize: 2048,
 			parallel: 1,
+			// a prompt in many batches, with progress reported after each
+			args: [...quiet, '-b', '16', '-ub', '16'],
+		});
+		const other = await loadEngine({
+			model: models.smolvlm,
+			contextSize: 2048,
+			parallel: 1,
 			args: quiet,
 		});
-		try {
-			const prompt = Array.from(
-				{ length: 60 },
-				(_, i) => `Fact ${i}: the number ${i} is ${i % 2 ? 'odd' : 'even'}.`
-			).join(' ');
-			let stop = false;
-			let started = () => {};
-			const first = new Promise<void>((resolve) => (started = resolve));
-			let prompts = 0;
-			const processing = (async () => {
-				while (!stop) {
-					const request = busy.chat({
+		const prompt = Array.from(
+			{ length: 60 },
+			(_, i) => `Fact ${i}: the number ${i} is ${i % 2 ? 'odd' : 'even'}.`
+		).join(' ');
+		let stop = false;
+		let midPrompt = () => {};
+		const busyMidPrompt = new Promise<void>((resolve) => (midPrompt = resolve));
+		// the busy engine processes prompts until the second model has replied
+		const processing = (async () => {
+			while (!stop) {
+				await busy.request(
+					'chat_completions',
+					{
 						messages: [{ role: 'user', content: prompt }],
 						max_tokens: 1,
 						cache_prompt: false,
+						stream: true,
+						return_progress: true,
 						...noThinking,
-					});
-					started();
-					await request;
-					prompts++;
-				}
-			})();
-			await first;
-			const before = prompts;
-			const other = await loadEngine({
-				model: models.smolvlm,
-				contextSize: 2048,
-				parallel: 1,
-				args: quiet,
+					},
+					{
+						onChunk: (chunk) => {
+							if (
+								typeof chunk === 'object'
+								&& chunk !== null
+								&& 'prompt_progress' in chunk
+							)
+								midPrompt();
+						},
+					}
+				);
+			}
+		})();
+		try {
+			await Promise.race([
+				busyMidPrompt,
+				processing.then(() =>
+					Promise.reject(new Error('the busy engine stopped'))
+				),
+			]);
+			const reply = await other.chat({
+				messages: [{ role: 'user', content: 'Say hi to everyone in the room.' }],
+				max_tokens: 4,
+				ignore_eos: true,
+				temperature: 0,
 			});
-			const reply = await other
-				.chat({
-					messages: [
-						{ role: 'user', content: 'Say hi to everyone in the room.' },
-					],
-					max_tokens: 4,
-					ignore_eos: true,
-					temperature: 0,
-				})
-				.finally(() => other.close());
-			const during = prompts - before;
+			expect(reply.usage?.completion_tokens).toBe(4);
 			stop = true;
 			await processing;
-			expect({
-				tokens: reply.usage?.completion_tokens,
-				busyKeptGoing: during > 0,
-			}).toEqual({
-				tokens: 4,
-				busyKeptGoing: true,
-			});
 		} finally {
+			stop = true;
+			await Promise.allSettled([processing]);
+			await other.close();
 			await busy.close();
 		}
 	});

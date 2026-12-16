@@ -71,16 +71,21 @@ function signalGroup(child, signal) {
 // The command running now, in a process group of its own, which a SIGINT, SIGTERM or SIGHUP is forwarded to.
 let current = null;
 let interrupted = null;
+let restoring = false;
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 	process.on(signal, () => {
-		// a second signal stops the restore too
+		// the first signal stops the build or tests, which skips to the restore; a second one stops the restore too
 		if (interrupted) {
 			if (current) signalGroup(current, 'SIGKILL');
 			console.error(RESTORE_HINT);
 			process.exit(128 + os.constants.signals[signal]);
 		}
 		interrupted = signal;
-		if (current) signalGroup(current, signal);
+		if (restoring)
+			console.error(
+				'test-sanitized: restoring the release build; signal again to stop it'
+			);
+		else if (current) signalGroup(current, signal);
 	});
 }
 
@@ -193,6 +198,7 @@ try {
 	}
 } finally {
 	console.log('test-sanitized: restoring the release build');
+	restoring = true;
 	const restored = await run(process.execPath, [
 		buildScript,
 		...(hadServer ? ['--server'] : []),

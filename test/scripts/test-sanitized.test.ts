@@ -60,7 +60,8 @@ describe('test-sanitized.mjs', () => {
 				fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + '\\n');
 				if (process.argv.some((a) => a.startsWith('--sanitize='))) {
 					const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
-					fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+					fs.writeFileSync(${JSON.stringify(pidFile)} + '.tmp', String(child.pid));
+					fs.renameSync(${JSON.stringify(pidFile)} + '.tmp', ${JSON.stringify(pidFile)});
 					setTimeout(() => {}, 60000);
 				}`
 				);
@@ -104,4 +105,41 @@ describe('test-sanitized.mjs', () => {
 			}
 		}
 	);
+
+	it('finishes the restore when the first signal comes during it', async () => {
+		// a stub build that fails the sanitized build, and takes a moment to restore
+		const dir = fs.mkdtempSync(
+			path.join(os.tmpdir(), 'llama-cpp-wrapper-sanitized-')
+		);
+		const restoring = path.join(dir, 'restoring');
+		const restored = path.join(dir, 'restored');
+		try {
+			fs.mkdirSync(path.join(dir, 'scripts'));
+			fs.copyFileSync(
+				'scripts/test-sanitized.mjs',
+				path.join(dir, 'scripts', 'test-sanitized.mjs')
+			);
+			fs.writeFileSync(
+				path.join(dir, 'scripts', 'build-native.mjs'),
+				`import fs from 'node:fs';
+				if (process.argv.some((a) => a.startsWith('--sanitize='))) process.exit(1);
+				fs.writeFileSync(${JSON.stringify(restoring)}, '');
+				setTimeout(() => fs.writeFileSync(${JSON.stringify(restored)}, ''), 1000);`
+			);
+			const script = spawn(
+				process.execPath,
+				[path.join(dir, 'scripts', 'test-sanitized.mjs'), 'undefined'],
+				{ stdio: 'ignore' }
+			);
+			const exited = new Promise<number | null>((resolve) =>
+				script.on('exit', (code) => resolve(code))
+			);
+			while (!fs.existsSync(restoring)) await new Promise((r) => setTimeout(r, 50));
+			script.kill('SIGTERM');
+			expect(await exited).toBe(143);
+			expect(fs.existsSync(restored)).toBe(true);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
