@@ -33,12 +33,19 @@ describe('engine lifecycle stress', () => {
 			await engine.chat(story(8));
 			await engine.close();
 		};
-		for (let i = 0; i < 5; i++) await run(); // warm-up: allocator pools, shader caches
-		const baseline = await settledRss();
-		for (let i = 0; i < cycles; i++) await run();
-		const growth = (await settledRss()) - baseline;
-		console.log(`RSS growth after ${cycles} cycles: ${growth.toFixed(1)} MiB`);
-		expect(growth).toBeLessThan(Math.max(32, cycles * 0.25));
+		for (let i = 0; i < 5; i++) await run(); // warm-up: shader caches
+		// a leak grows RSS in both of two equal windows; allocator pools and caches (which on macOS keep filling for
+		// 50–100 cycles, in steps) grow it in at most one
+		const growth: number[] = [];
+		for (let window = 0; window < 2; window++) {
+			const before = await settledRss();
+			for (let i = 0; i < cycles; i++) await run();
+			growth.push((await settledRss()) - before);
+		}
+		console.log(
+			`RSS growth over two windows of ${cycles} cycles: ${growth.map((g) => g.toFixed(1)).join(', ')} MiB`
+		);
+		expect(Math.min(...growth)).toBeLessThan(Math.max(32, cycles * 0.25));
 	});
 
 	it('closes during prompt processing and during generation', async () => {
