@@ -526,6 +526,7 @@ done
         "BOT": "github-actions",
         "BRANCH": "bump/llama-cpp",
       },
+      "if": "github.ref == 'refs/heads/main'",
       "permissions": {
         "actions": "write",
         "contents": "write",
@@ -563,19 +564,26 @@ prs() { gh pr list --head "$BRANCH" --state "$1" --json title,isCrossRepository 
   --jq '.[] | select(.isCrossRepository | not) | .title'; }
 open=$(prs open)
 closed=$(prs closed)
-# commits someone else pushed to the branch of an open pull request (a stale branch is replaced)
+# who else wrote or rewrote (amending keeps the author) the branch's commits, unless they were merged
+merged=$(gh pr list --head "$BRANCH" --state merged --json headRefOid,isCrossRepository \\
+  --jq '.[] | select(.isCrossRepository | not) | .headRefOid')
+tip=$(git rev-parse -q --verify "origin/$BRANCH" || true)
 others=""
-if [ -n "$open" ] && git rev-parse -q --verify "origin/$BRANCH" > /dev/null; then
-  others=$(git log "origin/main..origin/$BRANCH" --format=%an | { grep -vx "$BOT" || true; } | sort -u)
+if [ -n "$tip" ] && ! grep -qxF "$tip" <<< "$merged"; then
+  others=$(git log "origin/main..$tip" --format='%an%n%cn' | { grep -vx "$BOT" || true; } | sort -u)
 fi
 if [ "$latest" = "$current" ]; then
   echo "already at $latest"
   # a bump made some other way leaves the bot's pull request proposing an older tag
   stale=$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository \\
     --jq '.[] | select(.isCrossRepository | not) | .number')
-  for pr in $stale; do
-    gh pr close "$pr" --comment "llama.cpp is at $latest already."
-  done
+  if [ -n "$stale" ] && [ -n "$others" ]; then
+    echo "::notice::the pull request from $BRANCH has commits by others ($(tr '\\n' ' ' <<< "$others")); not closing it"
+  else
+    for pr in $stale; do
+      gh pr close "$pr" --comment "llama.cpp is at $latest already."
+    done
+  fi
   for issue in $(gh issue list --label bump-failed --state open --json number --jq '.[].number'); do
     gh issue close "$issue" --comment "llama.cpp is at $latest now."
   done

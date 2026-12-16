@@ -78,8 +78,10 @@ jobs:
   # Keeps one pull request moving the submodule to the latest llama.cpp release tag. Creating pull requests needs the
   # repository setting "Allow GitHub Actions to create and approve pull requests". Pushes made with the workflow token
   # don't trigger other workflows, so CI is started on the branch explicitly. The branch is rebuilt for each new tag,
-  # unless someone else has pushed to its open pull request; closing the pull request without merging skips that tag.
+  # unless it has someone else's work that wasn't merged; closing the pull request without merging skips that tag.
   release:
+    # a run from another branch would publish that branch's commits on the bump branch
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     concurrency: upstream-release
     permissions:
@@ -115,19 +117,26 @@ jobs:
             --jq '.[] | select(.isCrossRepository | not) | .title'; }
           open=$(prs open)
           closed=$(prs closed)
-          # commits someone else pushed to the branch of an open pull request (a stale branch is replaced)
+          # who else wrote or rewrote (amending keeps the author) the branch's commits, unless they were merged
+          merged=$(gh pr list --head "$BRANCH" --state merged --json headRefOid,isCrossRepository \
+            --jq '.[] | select(.isCrossRepository | not) | .headRefOid')
+          tip=$(git rev-parse -q --verify "origin/$BRANCH" || true)
           others=""
-          if [ -n "$open" ] && git rev-parse -q --verify "origin/$BRANCH" > /dev/null; then
-            others=$(git log "origin/main..origin/$BRANCH" --format=%an | { grep -vx "$BOT" || true; } | sort -u)
+          if [ -n "$tip" ] && ! grep -qxF "$tip" <<< "$merged"; then
+            others=$(git log "origin/main..$tip" --format='%an%n%cn' | { grep -vx "$BOT" || true; } | sort -u)
           fi
           if [ "$latest" = "$current" ]; then
             echo "already at $latest"
             # a bump made some other way leaves the bot's pull request proposing an older tag
             stale=$(gh pr list --head "$BRANCH" --state open --json number,isCrossRepository \
               --jq '.[] | select(.isCrossRepository | not) | .number')
-            for pr in $stale; do
-              gh pr close "$pr" --comment "llama.cpp is at $latest already."
-            done
+            if [ -n "$stale" ] && [ -n "$others" ]; then
+              echo "::notice::the pull request from $BRANCH has commits by others ($(tr '\n' ' ' <<< "$others")); not closing it"
+            else
+              for pr in $stale; do
+                gh pr close "$pr" --comment "llama.cpp is at $latest already."
+              done
+            fi
             for issue in $(gh issue list --label bump-failed --state open --json number --jq '.[].number'); do
               gh issue close "$issue" --comment "llama.cpp is at $latest now."
             done

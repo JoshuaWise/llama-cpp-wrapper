@@ -3,3 +3,4 @@ dist/
 test/fixtures/
 test/tsan.supp
 test/ubsan.supp
+test/**/__snapshots__/
