@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
 	ChatMessage,
 	ChatRequest,
+	ChatResult,
 	ContentPart,
 	Engine,
 	loadEngine,
@@ -152,16 +153,16 @@ for (const [name, model] of Object.entries(config.chat ?? {})) {
 	});
 }
 
-// Follow-up turns restore a context checkpoint instead of re-evaluating the history, which hybrid and sliding-window
-// models can't otherwise reuse. The history (about 2,300 tokens) is longer than current models' sliding windows (e.g.
-// 512 or 1024): a cache can reuse a history directly while it still holds every position.
+// Hybrid and sliding-window models can extend their cache but can't roll it back, except to a context checkpoint
+// (taken at the start of the last user message). Editing a long last message rolls back further than a sliding window
+// (e.g. 512 or 1024 tokens) plus a batch, so without checkpoints the whole history would be re-evaluated.
 const prefixReuseModels: ReadonlyArray<readonly [string, string | undefined]> = [
 	['hybrid', config.hybrid],
 	['swa', config.swa],
 ];
 for (const [kind, model] of prefixReuseModels) {
 	describeIf(model, kind)(`${kind} model prefix reuse`, () => {
-		it("doesn't re-evaluate the history on follow-up turns", async () => {
+		it("doesn't re-evaluate the history on follow-up turns or an edited last message", async () => {
 			const engine = await loadEngine({
 				model,
 				contextSize: 4096,
@@ -192,13 +193,22 @@ for (const [kind, model] of prefixReuseModels) {
 					});
 					return result;
 				};
+				const reusesHistory = (result: ChatResult) => {
+					expect(result.timings?.cache_n).toBeGreaterThan(1500);
+					expect(result.timings?.prompt_n).toBeLessThan(
+						(result.usage?.prompt_tokens ?? 0) / 2
+					);
+				};
 				await turn('Name a planet.');
-				await turn('Name another one.');
-				const third = await turn('And one more.');
-				expect(third.timings?.cache_n).toBeGreaterThan(1500);
-				expect(third.timings?.prompt_n).toBeLessThan(
-					(third.usage?.prompt_tokens ?? 0) / 2
-				);
+				reusesHistory(await turn('Name another one.'));
+
+				const cubes = Array.from(
+					{ length: 60 },
+					(_, i) => `${i + 1} cubed is ${(i + 1) ** 3}.`
+				).join(' ');
+				await turn(`Here are more facts: ${cubes} Name a moon.`);
+				messages.splice(-2); // the user edits their last message
+				reusesHistory(await turn(`Ignore these facts: ${cubes} Name a star.`));
 			} finally {
 				await engine.close();
 			}
