@@ -5,7 +5,8 @@ import { models, quiet } from '../native/native';
 // Cycles per scenario; raise it for a longer soak (e.g. under a sanitizer build).
 const cycles = Number(process.env.LLAMA_CPP_WRAPPER_STRESS_CYCLES || 100);
 
-jest.setTimeout(3_600_000);
+// generous for a sanitizer build on a software GPU, and scaled for longer soaks
+jest.setTimeout(3_600_000 + cycles * 60_000);
 
 const options = { model: models.stories, contextSize: 256, parallel: 1, args: quiet };
 const story = (maxTokens: number): ChatRequest => ({
@@ -27,7 +28,7 @@ async function settledRss(): Promise<number> {
 }
 
 describe('engine lifecycle stress', () => {
-	it(`loads, generates, and closes ${cycles} times without leaking`, async () => {
+	it(`loads, generates, and closes without leaking (after a warm-up, two windows of ${cycles} cycles)`, async () => {
 		const run = async () => {
 			const engine = await loadEngine(options);
 			await engine.chat(story(8));

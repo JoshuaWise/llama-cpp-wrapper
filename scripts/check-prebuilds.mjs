@@ -119,17 +119,22 @@ function elfInfo(file) {
 	};
 }
 
-// LLVM's objdump, which reads Mach-O: llvm-objdump, or Xcode's objdump on macOS (GNU objdump can't read Mach-O).
-function objdump() {
-	if (process.platform !== 'darwin') return 'llvm-objdump';
-	return spawnSync('llvm-objdump', ['--version']).error ? 'objdump' : 'llvm-objdump';
-}
+// LLVM's objdump, which reads Mach-O: llvm-objdump, or Xcode's objdump on macOS (GNU objdump, which Homebrew's binutils
+// can put first on the PATH, can't read Mach-O).
+const objdump =
+	process.platform === 'darwin' && spawnSync('llvm-objdump', ['--version']).error
+		? ['xcrun', 'objdump']
+		: ['llvm-objdump'];
 
 // The CPU type, rpaths, loaded libraries, and minimum macOS version of a Mach-O file.
 function machoInfo(file) {
-	const out = execFileSync(objdump(), ['--macho', '--private-headers', file], {
-		encoding: 'utf8',
-	});
+	const out = execFileSync(
+		objdump[0],
+		[...objdump.slice(1), '--macho', '--private-headers', file],
+		{
+			encoding: 'utf8',
+		}
+	);
 	const commands = out.split(/\nLoad command \d+\n/);
 	const field = (cmd, key) => new RegExp(`\\n\\s*${key} (\\S+)`).exec(cmd)?.[1];
 	const build = commands.find((c) => /cmd LC_BUILD_VERSION\b/.test(c));
