@@ -139,13 +139,16 @@ describe('native addon', () => {
 						/cmd LC_RPATH\n.*\n\s*path (\S+)/g
 					),
 				];
-				// a sanitizer build also finds the sanitizer's runtime the way clang links it
-				const runtime = process.env.DYLD_INSERT_LIBRARIES;
-				const sanitizerRpaths = runtime
-					? ['@executable_path', path.dirname(runtime)]
-					: [];
+				// a library linked with a sanitizer's runtime also gets the rpaths clang adds to find it: the executable's
+				// directory and the toolchain's runtime directory
+				const runtime = /@rpath\/(libclang_rt\.\w+_osx_dynamic\.dylib)/.exec(
+					inspect('otool', ['-L', file])
+				)?.[1];
+				const isSanitizerRpath = (p: string) =>
+					runtime !== undefined
+					&& (p === '@executable_path' || fs.existsSync(path.join(p, runtime)));
 				expect(
-					rpaths.map((m) => m[1]).filter((p) => !sanitizerRpaths.includes(p))
+					rpaths.map((m) => m[1]).filter((p) => !isSanitizerRpath(p))
 				).toEqual(['@loader_path']);
 			} else {
 				const dynamic = inspect('readelf', ['-d', file]);
