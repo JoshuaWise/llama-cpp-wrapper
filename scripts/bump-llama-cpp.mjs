@@ -43,6 +43,8 @@ git('clean', '-fdq');
 // shallowly only into a shallow checkout: --depth would make a full one shallow
 const depth = git('rev-parse', '--is-shallow-repository') === 'true' ? ['--depth=1'] : [];
 run('git', ['-C', llamaDir, 'fetch', ...depth, 'origin', 'tag', tag]);
+// a commit made in the submodule (e.g. a patch fix not exported yet) stays reachable by this
+console.log(`deps/llama.cpp was at ${git('rev-parse', 'HEAD')}`);
 git('checkout', '-q', tag);
 
 // the build applies every patch, so each one must either apply or be deleted first
