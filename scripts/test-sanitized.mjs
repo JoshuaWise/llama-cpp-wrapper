@@ -77,14 +77,18 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 	process.on(signal, () => {
 		// The first signal stops the build or tests, which skips to the restore; a second one stops the restore too. A
 		// repeat within a second is the same one twice: npm forwards the terminal's Ctrl-C to a script that also got it.
-		if (interrupted && Date.now() - interruptedAt < 1000) return;
+		if (interrupted && performance.now() - interruptedAt < 1000) return;
 		if (interrupted) {
 			if (current) signalGroup(current, 'SIGKILL');
 			console.error(RESTORE_HINT);
 			process.exit(128 + os.constants.signals[signal]);
 		}
 		interrupted = signal;
-		interruptedAt = Date.now();
+		interruptedAt = performance.now();
+		// a hung-up terminal fails writes; the restore must go on regardless
+		if (signal === 'SIGHUP')
+			for (const stream of [process.stdout, process.stderr])
+				stream.on('error', () => {});
 		if (restoring)
 			console.error(
 				'test-sanitized: restoring the release build; signal again to stop it'

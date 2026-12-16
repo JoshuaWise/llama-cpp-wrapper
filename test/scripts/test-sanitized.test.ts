@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { ChildProcess, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +12,14 @@ async function waitForFile(file: string, exited: Promise<unknown>) {
 		await new Promise((r) => setTimeout(r, 50));
 	}
 }
+
+// Kills a script a failed test left running.
+function stop(script: ChildProcess | undefined) {
+	if (script && script.exitCode === null && script.signalCode === null)
+		script.kill('SIGKILL');
+}
+
+jest.setTimeout(30_000);
 
 describe('test-sanitized.mjs', () => {
 	it('rejects a missing or unknown sanitizer, and watch mode, without building', () => {
@@ -45,20 +53,23 @@ describe('test-sanitized.mjs', () => {
 		}
 	});
 
-	it.each<[NodeJS.Signals, number, number]>([
-		['SIGTERM', 143, 1],
-		['SIGHUP', 129, 1],
+	it.each<[NodeJS.Signals, number, number, boolean]>([
+		['SIGTERM', 143, 0, true],
+		['SIGHUP', 129, 0, true],
 		// npm forwards a terminal's Ctrl-C to a script that got it from the terminal too
-		['SIGINT', 130, 2],
+		['SIGINT', 130, 100, true],
+		// a deliberate second signal stops the restore
+		['SIGTERM', 143, 1200, false],
 	])(
-		'forwards %s to the whole build, restores the release build, and exits with the signal (sent %i times)',
-		async (signal, status, times) => {
+		'forwards %s to the whole build, and restores the release build unless signalled again (%i ms later)',
+		async (signal, status, again, restores) => {
 			// a copy beside a stub build script that records its arguments and, for the sanitized build, waits on a child
 			const dir = fs.mkdtempSync(
 				path.join(os.tmpdir(), 'llama-cpp-wrapper-sanitized-')
 			);
 			const log = path.join(dir, 'calls');
 			const pidFile = path.join(dir, 'grandchild');
+			let script: ChildProcess | undefined;
 			try {
 				fs.mkdirSync(path.join(dir, 'scripts'));
 				fs.copyFileSync(
@@ -71,7 +82,7 @@ describe('test-sanitized.mjs', () => {
 				import { spawn } from 'node:child_process';
 				const record = () => fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + '\\n');
 				// the restore takes a moment, and is recorded once it's done
-				if (!process.argv.some((a) => a.startsWith('--sanitize='))) setTimeout(record, 500);
+				if (!process.argv.some((a) => a.startsWith('--sanitize='))) setTimeout(record, 2000);
 				else {
 					record();
 					const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
@@ -80,20 +91,22 @@ describe('test-sanitized.mjs', () => {
 					setTimeout(() => {}, 60000);
 				}`
 				);
-				const script = spawn(
+				script = spawn(
 					process.execPath,
 					[path.join(dir, 'scripts', 'test-sanitized.mjs'), 'undefined'],
 					{ stdio: 'ignore' }
 				);
+				const running = script;
 				const exited = new Promise<number | null>((resolve) =>
-					script.on('exit', (code) => resolve(code))
+					running.on('exit', (code) => resolve(code))
 				);
 				await waitForFile(pidFile, exited);
 				const grandchild = Number(fs.readFileSync(pidFile, 'utf8'));
+				running.kill(signal);
 				// spaced, as two signals pending at once merge into one
-				for (let i = 0; i < times; i++) {
-					if (i) await new Promise((r) => setTimeout(r, 100));
-					script.kill(signal);
+				if (again) {
+					await new Promise((r) => setTimeout(r, again));
+					running.kill(signal);
 				}
 				expect(await exited).toBe(status);
 				const calls = fs
@@ -103,7 +116,7 @@ describe('test-sanitized.mjs', () => {
 					.map((line) => JSON.parse(line));
 				expect(calls).toEqual([
 					['--sanitize=undefined', '-DGGML_CPU_ALL_VARIANTS=OFF'],
-					[],
+					...(restores ? [[]] : []),
 				]);
 				// the build's own child got the signal too
 				const alive = () => {
@@ -119,6 +132,7 @@ describe('test-sanitized.mjs', () => {
 					await new Promise((r) => setTimeout(r, 50));
 				expect(alive()).toBe(false);
 			} finally {
+				stop(script);
 				fs.rmSync(dir, { recursive: true, force: true });
 			}
 		}
@@ -131,6 +145,7 @@ describe('test-sanitized.mjs', () => {
 		);
 		const restoring = path.join(dir, 'restoring');
 		const restored = path.join(dir, 'restored');
+		let script: ChildProcess | undefined;
 		try {
 			fs.mkdirSync(path.join(dir, 'scripts'));
 			fs.copyFileSync(
@@ -144,19 +159,21 @@ describe('test-sanitized.mjs', () => {
 				fs.writeFileSync(${JSON.stringify(restoring)}, '');
 				setTimeout(() => fs.writeFileSync(${JSON.stringify(restored)}, ''), 1000);`
 			);
-			const script = spawn(
+			script = spawn(
 				process.execPath,
 				[path.join(dir, 'scripts', 'test-sanitized.mjs'), 'undefined'],
 				{ stdio: 'ignore' }
 			);
+			const running = script;
 			const exited = new Promise<number | null>((resolve) =>
-				script.on('exit', (code) => resolve(code))
+				running.on('exit', (code) => resolve(code))
 			);
 			await waitForFile(restoring, exited);
-			script.kill('SIGTERM');
+			running.kill('SIGTERM');
 			expect(await exited).toBe(143);
 			expect(fs.existsSync(restored)).toBe(true);
 		} finally {
+			stop(script);
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});
