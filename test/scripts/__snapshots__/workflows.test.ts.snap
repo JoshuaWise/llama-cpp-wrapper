@@ -438,6 +438,7 @@ exports[`GitHub workflows upstream.yml parses strictly, its jobs are complete, a
   "jobs": {
     "master": {
       "concurrency": "upstream-master",
+      "if": "github.ref == 'refs/heads/main'",
       "permissions": {
         "contents": "read",
         "issues": "write",
@@ -592,7 +593,16 @@ elif grep -qxF "$title" <<< "$open"; then
 elif grep -qxF "$title" <<< "$closed"; then
   echo "::notice::a pull request for $latest was closed without merging; skipping it"
 elif [ -n "$others" ]; then
-  echo "::notice::$BRANCH has commits by others ($(tr '\\n' ' ' <<< "$others")); not replacing it with $latest"
+  message="$BRANCH has commits by others ($(tr '\\n' ' ' <<< "$others")), so it isn't replaced with $latest."
+  echo "::notice::$message"
+  # with no open pull request to show it, the branch would block bumps unnoticed
+  if [ -z "$open" ]; then
+    gh label create bump-blocked --color FBCA04 --force
+    if [ -z "$(gh issue list --label bump-blocked --state open --json number --jq '.[0].number')" ]; then
+      gh issue create --label bump-blocked --title "Bumping llama.cpp is blocked" \\
+        --body "$message Delete the branch (or merge a pull request from it) to resume bumps."
+    fi
+  fi
 else
   echo "newer=true" >> "$GITHUB_OUTPUT"
 fi
@@ -650,8 +660,10 @@ else
   gh pr create --head "$BRANCH" --title "$title" --body "$body"
 fi
 gh workflow run ci.yml --ref "$BRANCH"
-for issue in $(gh issue list --label bump-failed --state open --json number --jq '.[].number'); do
-  gh issue close "$issue" --comment "Bumping to $TAG worked: $RUN_URL"
+for label in bump-failed bump-blocked; do
+  for issue in $(gh issue list --label "$label" --state open --json number --jq '.[].number'); do
+    gh issue close "$issue" --comment "Bumping to $TAG worked: $RUN_URL"
+  done
 done
 ",
         },

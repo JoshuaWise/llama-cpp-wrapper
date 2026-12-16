@@ -3,11 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 // Runs build-native.mjs with arguments it must reject. --dry-run comes first, so that even if the validation broke,
-// nothing would be built or changed.
+// nothing would be built or changed. Dry runs here pass --unpinned: they don't need the pin, and the nightly job runs
+// them with llama.cpp at master.
 function rejected(args: string[], env: NodeJS.ProcessEnv = process.env) {
 	const result = spawnSync(
 		process.execPath,
-		['scripts/build-native.mjs', '--dry-run', ...args],
+		['scripts/build-native.mjs', '--dry-run', '--unpinned', ...args],
 		{
 			encoding: 'utf8',
 			env,
@@ -55,7 +56,7 @@ describe('build-native.mjs', () => {
 		]) {
 			const result = spawnSync(
 				process.execPath,
-				['scripts/build-native.mjs', '--dry-run', ...args],
+				['scripts/build-native.mjs', '--dry-run', '--unpinned', ...args],
 				{
 					encoding: 'utf8',
 				}
@@ -90,7 +91,13 @@ describe('build-native.mjs', () => {
 	it('accepts a valid configuration in a dry run', () => {
 		const result = spawnSync(
 			process.execPath,
-			['scripts/build-native.mjs', '--dry-run', '--', '-DGGML_NATIVE=ON'],
+			[
+				'scripts/build-native.mjs',
+				'--dry-run',
+				'--unpinned',
+				'--',
+				'-DGGML_NATIVE=ON',
+			],
 			{
 				encoding: 'utf8',
 			}
@@ -108,6 +115,7 @@ describe('build-native.mjs', () => {
 				[
 					'scripts/build-native.mjs',
 					'--dry-run',
+					'--unpinned',
 					'--sanitize=thread',
 					...(debug ? ['--debug'] : []),
 					// added to, not replaced

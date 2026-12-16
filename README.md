@@ -124,7 +124,7 @@ A nightly CI job builds against llama.cpp `master` (skipping patches master alre
 node scripts/bump-llama-cpp.mjs b13400   # a llama.cpp release tag
 ```
 
-It moves the submodule, stops if a patch no longer applies or is upstream now (update or delete it, building with `--unpinned` meanwhile, then re-run), regenerates `THIRD_PARTY_LICENSES`, rebuilds, and runs the tests. It refuses to start if `deps/llama.cpp` has changes other than the patches. CI keeps a pull request like this open for the latest llama.cpp release (closing it skips that release; it isn't replaced while it has commits by anyone else) (enable "Allow GitHub Actions to create and approve pull requests" in the repository settings), and opens an issue when a bump fails.
+It moves the submodule, stops if a patch no longer applies or is upstream now (update or delete it, building with `--unpinned` meanwhile, then re-run), regenerates `THIRD_PARTY_LICENSES`, rebuilds, and runs the tests. It refuses to start if `deps/llama.cpp` has changes other than the patches. CI keeps a pull request like this open for the latest llama.cpp release (closing it skips that release). The branch isn't replaced while it has unmerged commits by anyone else; with no open pull request, an issue says so, and deleting the branch resumes bumps. CI also opens an issue when a bump fails. Enable "Allow GitHub Actions to create and approve pull requests" in the repository settings.
 
 ## License
 
