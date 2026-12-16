@@ -116,7 +116,7 @@ A nightly CI job builds against llama.cpp `master` (skipping patches master alre
 
 ### Upstream patches
 
-`patches/` holds small patches applied to the submodule at build time, each meant to be upstreamed (the goal is an empty directory): a non-exiting argument parser, `server_prepare_params()` exposed from `server-context`, sub-second cancellation polling, keeping a host's already-loaded backends, a chainable load-progress callback (so loads can be cancelled), a thread-safe log scope for `--fit`, thread-safe date formatting and log settings, a race-free queue start, Vulkan device state that doesn't race between contexts, and a thread-safe mtmd logger.
+`patches/` holds small patches applied to the submodule at build time, each meant to be upstreamed (the goal is an empty directory): a non-exiting argument parser, `server_prepare_params()` exposed from `server-context`, sub-second cancellation polling, keeping a host's already-loaded backends, a chainable load-progress callback (so loads can be cancelled), a thread-safe log scope for `--fit`, thread-safe date formatting and log settings, a race-free queue start, Vulkan device state that doesn't race between contexts, a thread-safe mtmd logger, and a JSON error type that can be caught across libraries on macOS.
 
 ### Updating llama.cpp
 

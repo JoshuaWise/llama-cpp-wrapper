@@ -1,0 +1,37 @@
+diff --git a/common/json.cpp b/common/json.cpp
+index 37713ce..c944719 100644
+--- a/common/json.cpp
++++ b/common/json.cpp
+@@ -13,6 +13,8 @@
+ 
+ using nlohmann::ordered_json;
+ 
++common_json_error::~common_json_error() = default;
++
+ // a common_json is the backing value, so any value of a tree can be used as a common_json
+ static_assert(sizeof(ordered_json)  <= sizeof(common_json),  "common_json storage is too small");
+ static_assert(alignof(ordered_json) <= alignof(common_json), "common_json alignment is too weak");
+diff --git a/common/json.h b/common/json.h
+index 95b6d6f..4f46307 100644
+--- a/common/json.h
++++ b/common/json.h
+@@ -33,8 +33,18 @@ class common_json;
+ // common_json_value holds a list of these, and each of them holds a value, so one must come first
+ struct common_json_item;
+ 
+-struct common_json_error : std::runtime_error {
++// thrown across shared libraries, so its type_info must be a single exported copy: the out-of-line destructor emits it
++// once, in json.cpp, and the visibility keeps callers built with -fvisibility=hidden from hiding their reference to it
++// (otherwise macOS gives each library a private copy, and catch clauses in other libraries never match)
++#if defined(__GNUC__)
++#    define COMMON_JSON_ERROR_VISIBLE __attribute__((visibility("default")))
++#else
++#    define COMMON_JSON_ERROR_VISIBLE
++#endif
++
++struct COMMON_JSON_ERROR_VISIBLE common_json_error : std::runtime_error {
+     using std::runtime_error::runtime_error;
++    ~common_json_error() override;
+ };
+ 
+ // one value, tagged so that this header stays free of the backing library

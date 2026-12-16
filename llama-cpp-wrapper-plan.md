@@ -316,6 +316,7 @@ The published package is one npm package containing compiled JS, type declaratio
 10. The Vulkan backend resets its device-lost diagnostics only with serialized submissions, the only mode that records or reads them, since contexts on one device compute concurrently (found with TSan).
 11. mtmd's logger state is atomic, and measuring a projector's memory mutes logging on its own thread instead of swapping the process-wide logger out and back, which interleaved between concurrent loads and could leave mtmd's logging silenced for good (found with TSan).
 12. The Vulkan backend sets the device state that contexts read without its lock (whether flash attention's sparse-index compaction uses subgroups, the matmul tile selectors and size enables, the FWHT rows per workgroup) only when it creates the device; it used to rewrite them on every lazy pipeline load while other contexts on the device read them (found with TSan and review).
+13. `common_json_error` has an out-of-line destructor and default visibility, so its type info is a single exported copy. It was defined only in its header, so on macOS each library had a private copy, and an embedder's `catch (const common_json_error &)` never matched one thrown in `libllama-common`: a body that isn't JSON came back as a 500 instead of a 400.
 
 Anything else Phase 0 uncovers (e.g. process-global state in `server-context` that breaks multiple engines per process) gets the same treatment: patch upstream, carry it temporarily, delete it when upstream lands.
 
