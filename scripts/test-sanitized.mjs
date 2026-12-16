@@ -49,6 +49,11 @@ if (typeof sanitizer !== 'string' || !Object.hasOwn(SANITIZERS, sanitizer)) {
 	console.error(usage);
 	process.exit(2);
 }
+// Jest runs in a process group of its own, which can't read the terminal
+if (jestArgs.some((arg) => /^--watch(All)?(=|$)/.test(arg))) {
+	console.error('test-sanitized: watch mode is not supported');
+	process.exit(2);
+}
 const { library, env } = SANITIZERS[sanitizer];
 
 const RESTORE_HINT =
@@ -63,10 +68,10 @@ function signalGroup(child, signal) {
 	}
 }
 
-// The command running now, in a process group of its own, which a SIGINT or SIGTERM is forwarded to.
+// The command running now, in a process group of its own, which a SIGINT, SIGTERM or SIGHUP is forwarded to.
 let current = null;
 let interrupted = null;
-for (const signal of ['SIGINT', 'SIGTERM']) {
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 	process.on(signal, () => {
 		// a second signal stops the restore too
 		if (interrupted) {
@@ -89,7 +94,10 @@ function run(command, args, extraEnv = {}) {
 			detached: true,
 		});
 		current = child;
-		child.on('error', reject);
+		child.on('error', (err) => {
+			current = null;
+			reject(err);
+		});
 		child.on('exit', (code, signal) => {
 			current = null;
 			if (signal)

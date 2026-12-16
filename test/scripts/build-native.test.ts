@@ -102,6 +102,7 @@ describe('build-native.mjs', () => {
 	const linuxIt = process.platform === 'linux' ? it : it.skip;
 	linuxIt("makes TSan builds instrument and use each library's own std::string", () => {
 		for (const debug of [false, true]) {
+			const config = debug ? 'DEBUG' : 'RELEASE';
 			const result = spawnSync(
 				process.execPath,
 				[
@@ -109,17 +110,18 @@ describe('build-native.mjs', () => {
 					'--dry-run',
 					'--sanitize=thread',
 					...(debug ? ['--debug'] : []),
+					// added to, not replaced
+					`-DCMAKE_SHARED_LINKER_FLAGS_${config}=-Wl,--as-needed`,
 				],
 				{ encoding: 'utf8' }
 			);
 			expect(result.status).toBe(0);
 			const defines = JSON.parse(result.stdout.slice(result.stdout.indexOf('{')));
-			const config = debug ? 'DEBUG' : 'RELEASE';
 			expect(defines[`CMAKE_CXX_FLAGS_${config}`]).toContain(
 				'-D_GLIBCXX_ASSERTIONS'
 			);
 			expect(defines[`CMAKE_SHARED_LINKER_FLAGS_${config}`]).toBe(
-				'-Wl,-Bsymbolic-functions'
+				'-Wl,--as-needed -Wl,-Bsymbolic-functions'
 			);
 			expect(defines[`CMAKE_MODULE_LINKER_FLAGS_${config}`]).toBe(
 				'-Wl,-Bsymbolic-functions'

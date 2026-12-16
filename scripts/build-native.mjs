@@ -265,9 +265,10 @@ function cmakeDefines(options, build) {
 		const base = options.debug ? '-g' : '-O3 -DNDEBUG -g1';
 		defines[`CMAKE_CXX_FLAGS_${config}`] =
 			`${defines[`CMAKE_CXX_FLAGS_${config}`] ?? base} -D_GLIBCXX_ASSERTIONS`;
-		for (const kind of ['SHARED', 'MODULE'])
-			defines[`CMAKE_${kind}_LINKER_FLAGS_${config}`] ??=
-				'-Wl,-Bsymbolic-functions';
+		for (const kind of ['SHARED', 'MODULE']) {
+			const name = `CMAKE_${kind}_LINKER_FLAGS_${config}`;
+			defines[name] = `${defines[name] ?? ''} -Wl,-Bsymbolic-functions`.trim();
+		}
 	}
 	if (process.platform === 'darwin') defines.CMAKE_OSX_DEPLOYMENT_TARGET ??= '13.3';
 	return defines;

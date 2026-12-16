@@ -315,7 +315,7 @@ The published package is one npm package containing compiled JS, type declaratio
 9. `server_queue::start_loop()` sets its idle timer under the queue's mutex, since a request can be posted from another thread before the loop starts (found with TSan).
 10. The Vulkan backend resets its device-lost diagnostics only with serialized submissions, the only mode that records or reads them, since contexts on one device compute concurrently (found with TSan).
 11. mtmd's logger state is atomic, and measuring a projector's memory mutes logging on its own thread instead of swapping the process-wide logger out and back, which interleaved between concurrent loads and could leave mtmd's logging silenced for good (found with TSan).
-12. The Vulkan backend decides once, when it creates a device, whether flash attention's sparse-index compaction uses subgroups; it used to rewrite that choice on every lazy pipeline load while other contexts on the device read it (found with TSan).
+12. The Vulkan backend sets the device state that contexts read without its lock (whether flash attention's sparse-index compaction uses subgroups, the matmul tile selectors, the FWHT rows per workgroup) only when it creates the device; it used to rewrite them on every lazy pipeline load while other contexts on the device read them (found with TSan and review).
 
 Anything else Phase 0 uncovers (e.g. process-global state in `server-context` that breaks multiple engines per process) gets the same treatment: patch upstream, carry it temporarily, delete it when upstream lands.
 

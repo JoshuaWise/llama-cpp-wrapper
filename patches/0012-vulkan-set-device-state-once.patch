@@ -1,8 +1,19 @@
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 819ea95..7af6ea8 100644
+index 819ea95..102ed33 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -3947,7 +3947,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -3502,7 +3502,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     }
+ 
+     // Set up tile selector functions
+-    if (device->coopmat2) {
++    if (device->matmul_tile_selector) {
++        // once, by the device's first walk: contexts call them without the device mutex while later walks run
++    } else if (device->coopmat2) {
+         device->matmul_tile_selector = [](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t shader_core_count,
+                                           const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
+             if (configs.size() <= 1) return 0;
+@@ -3947,7 +3949,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
  
          // Fast ballot prefix-sum path when the device supports full subgroups; otherwise
          // a shared-memory prefix-sum fallback. Both emit a deterministic ascending list.
@@ -10,7 +21,30 @@ index 819ea95..7af6ea8 100644
          if (device->fa_sparse_compact_use_subgroups) {
              const uint32_t compact_wg = std::max(device->subgroup_size, (compact_max / device->subgroup_size) * device->subgroup_size);
              const uint32_t compact_num_sg = compact_wg / device->subgroup_size;
-@@ -5554,6 +5553,9 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -4368,7 +4369,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                 if (device->subgroup_size <= n) {
+                     ggml_vk_create_pipeline(device, device->pipeline_fwht_f32[idx], "fwht_f32", fwht_f32_len, fwht_f32_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows }, 1, true, true, device->subgroup_size);
+                     ggml_vk_create_pipeline(device, device->pipeline_fwht_f16[idx], "fwht_f16", fwht_f16_len, fwht_f16_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows }, 1, true, true, device->subgroup_size);
+-                    device->fwht_rows_per_wg[idx] = fwht_rows;
++                    // written only by the device's first walk: contexts read it without the device mutex
++                    if (device->fwht_rows_per_wg[idx] != fwht_rows) {
++                        device->fwht_rows_per_wg[idx] = fwht_rows;
++                    }
+                 }
+             } else {
+                 // wide blocks trade rows per workgroup for a smaller register block
+@@ -4378,7 +4382,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                     block_size * rows <= device->properties.limits.maxComputeWorkGroupInvocations) {
+                     ggml_vk_create_pipeline(device, device->pipeline_fwht_f32[idx], "fwht_shmem_f32", fwht_shmem_f32_len, fwht_shmem_f32_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows }, 1);
+                     ggml_vk_create_pipeline(device, device->pipeline_fwht_f16[idx], "fwht_shmem_f16", fwht_shmem_f16_len, fwht_shmem_f16_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows }, 1);
+-                    device->fwht_rows_per_wg[idx] = rows;
++                    if (device->fwht_rows_per_wg[idx] != rows) {
++                        device->fwht_rows_per_wg[idx] = rows;
++                    }
+                 }
+             }
+             ++idx;
+@@ -5554,6 +5560,9 @@ vk_device ggml_vk_get_device(size_t idx) {
                  subgroup_size_control_features.subgroupSizeControl;
  
          device->subgroup_require_full_support = subgroup_size_control_features.computeFullSubgroups;
