@@ -6,6 +6,7 @@ import { addonPath, models, native, quiet, RawEngine, ssePayloads } from './nati
 
 jest.setTimeout(120_000);
 
+const gpuBackend = process.platform === 'darwin' ? 'MTL' : 'Vulkan';
 const storiesArgs = ['-m', models.stories, '-c', '256', '-np', '1', ...quiet];
 const chatBody = (content: string, maxTokens: number, stream: boolean) =>
 	JSON.stringify({
@@ -478,7 +479,9 @@ describe('process integration', () => {
 		catch (err) { console.log(JSON.stringify({ type: err.type, message: err.message })); await engine.close(); return; }
 	`;
 
-	it('fails loudly without a GPU', () => {
+	// hiding the GPU needs the Vulkan loader; Metal can't be hidden
+	const linuxIt = process.platform === 'linux' ? it : it.skip;
+	linuxIt('fails loudly without a GPU', () => {
 		const env = { ...process.env };
 		delete env.GGML_VK_VISIBLE_DEVICES; // the software Vulkan device is then ignored
 		env.VK_ICD_FILENAMES = '/nonexistent.json';
@@ -530,9 +533,8 @@ describe('process integration', () => {
 			fs.cpSync(path.dirname(addonPath), cwd, { recursive: true });
 			const script = `
 				const engine = new addon.Engine();
-				await engine.load([...${JSON.stringify(storiesArgs)}, '--device', 'Vulkan0']);
-				const maps = require('node:fs').readFileSync('/proc/self/maps', 'utf8');
-				const libs = [...new Set(maps.split('\\n').map((l) => l.split(/\\s+/)[5]).filter((p) => p && /libggml/.test(p)))];
+				await engine.load([...${JSON.stringify(storiesArgs)}, '--device', ${JSON.stringify(`${gpuBackend}0`)}]);
+				const libs = process.report.getReport().sharedObjects.filter((p) => /libggml/.test(p));
 				await engine.close();
 				console.log(JSON.stringify({ libs }));
 			`;
