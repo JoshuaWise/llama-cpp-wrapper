@@ -3,10 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { llamaCppBuild } from '../../dist/index';
+import { gpuBackend } from './native';
 
 const platform = `${process.platform}-${process.arch}`;
 const prebuildDir = path.resolve('prebuilds', platform);
-const gpuBackend = process.platform === 'darwin' ? 'MTL' : 'Vulkan';
 
 // Loads the addon at `file` in a fresh Node process and reports what it saw, so each run starts with no backends loaded.
 function probe(file: string, env: NodeJS.ProcessEnv = process.env) {

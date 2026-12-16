@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -119,11 +119,15 @@ function elfInfo(file) {
 	};
 }
 
+// LLVM's objdump, which reads Mach-O: llvm-objdump, or Xcode's objdump on macOS (GNU objdump can't read Mach-O).
+function objdump() {
+	if (process.platform !== 'darwin') return 'llvm-objdump';
+	return spawnSync('llvm-objdump', ['--version']).error ? 'objdump' : 'llvm-objdump';
+}
+
 // The CPU type, rpaths, loaded libraries, and minimum macOS version of a Mach-O file.
 function machoInfo(file) {
-	// Apple's objdump is LLVM's; elsewhere, GNU objdump can't read Mach-O
-	const objdump = process.platform === 'darwin' ? 'objdump' : 'llvm-objdump';
-	const out = execFileSync(objdump, ['--macho', '--private-headers', file], {
+	const out = execFileSync(objdump(), ['--macho', '--private-headers', file], {
 		encoding: 'utf8',
 	});
 	const commands = out.split(/\nLoad command \d+\n/);

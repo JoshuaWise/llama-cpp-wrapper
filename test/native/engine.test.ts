@@ -2,11 +2,18 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { addonPath, models, native, quiet, RawEngine, ssePayloads } from './native';
+import {
+	addonPath,
+	gpuBackend,
+	models,
+	native,
+	quiet,
+	RawEngine,
+	ssePayloads,
+} from './native';
 
 jest.setTimeout(120_000);
 
-const gpuBackend = process.platform === 'darwin' ? 'MTL' : 'Vulkan';
 const storiesArgs = ['-m', models.stories, '-c', '256', '-np', '1', ...quiet];
 const chatBody = (content: string, maxTokens: number, stream: boolean) =>
 	JSON.stringify({
@@ -244,6 +251,16 @@ describe('engine lifecycle', () => {
 		expect(bad.status).toBe(400);
 		expect(JSON.parse(bad.body).error.type).toBe('invalid_request_error');
 
+		// a parameter of the wrong type falls back to its default (llama.cpp catches its JSON error for it)
+		const wrongType = await engine.request(
+			'chat_completions',
+			JSON.stringify({
+				...JSON.parse(chatBody('Hi', 1, false)),
+				parallel_tool_calls: 'x',
+			})
+		).promise;
+		expect(wrongType.status).toBe(200);
+
 		const tooLong = await engine.request(
 			'chat_completions',
 			chatBody('word '.repeat(2000), 4, false)
@@ -480,8 +497,8 @@ describe('process integration', () => {
 	`;
 
 	// hiding the GPU needs the Vulkan loader; Metal can't be hidden
-	const linuxIt = process.platform === 'linux' ? it : it.skip;
-	linuxIt('fails loudly without a GPU', () => {
+	const vulkanIt = process.platform === 'darwin' ? it.skip : it;
+	vulkanIt('fails loudly without a GPU', () => {
 		const env = { ...process.env };
 		delete env.GGML_VK_VISIBLE_DEVICES; // the software Vulkan device is then ignored
 		env.VK_ICD_FILENAMES = '/nonexistent.json';

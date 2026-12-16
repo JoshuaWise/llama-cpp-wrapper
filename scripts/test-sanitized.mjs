@@ -12,7 +12,7 @@ const usage =
 	+ 'llama-server if it was built; other build options are not restored).';
 
 // On macOS the runtime removes itself from DYLD_INSERT_LIBRARIES at startup unless told not to, and the tests' child
-// processes would then start without it.
+// processes (and the ffmpeg that video input spawns) would then start without it.
 const keepPreload = process.platform === 'darwin' ? ':strip_env=0' : '';
 
 // The runtime library each sanitizer needs loaded before Node starts (Node itself isn't instrumented), and its

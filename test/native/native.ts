@@ -18,6 +18,8 @@ export interface RawBinding {
 }
 
 export const platform = `${process.platform}-${process.arch}`;
+// The name llama.cpp gives the GPU backend (its devices are named <backend>0, <backend>1, ...).
+export const gpuBackend = process.platform === 'darwin' ? 'MTL' : 'Vulkan';
 export const addonPath = path.resolve('prebuilds', platform, 'llama-cpp-wrapper.node');
 
 // The directory holding the test models (see scripts/fetch-test-models.mjs).

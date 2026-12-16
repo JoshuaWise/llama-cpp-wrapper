@@ -154,8 +154,9 @@ for (const [name, model] of Object.entries(config.chat ?? {})) {
 }
 
 // Hybrid and sliding-window models can extend their cache but can't roll it back, except to a context checkpoint
-// (taken at the start of the last user message). Editing a long last message rolls back further than a sliding window
-// (e.g. 512 or 1024 tokens) plus a batch, so without checkpoints the whole history would be re-evaluated.
+// (taken at the start of the last user message). A sliding-window cache keeps one batch of positions (-ub, 512 by
+// default) beyond its window, and editing a long last message rolls back further than that, so without checkpoints
+// the whole history would be re-evaluated.
 const prefixReuseModels: ReadonlyArray<readonly [string, string | undefined]> = [
 	['hybrid', config.hybrid],
 	['swa', config.swa],

@@ -33,9 +33,9 @@ describe('engine lifecycle stress', () => {
 			await engine.chat(story(8));
 			await engine.close();
 		};
-		for (let i = 0; i < 5; i++) await run(); // warm-up: shader caches
-		// a leak grows RSS in both of two equal windows; allocator pools and caches (which on macOS keep filling for
-		// 50–100 cycles, in steps) grow it in at most one
+		// warm-up: allocator pools and caches, which on macOS keep filling for 50–100 cycles, in steps, then plateau
+		for (let i = 0; i < 150; i++) await run();
+		// a leak grows RSS in both of two equal windows; a late step of the warm-up's growth, in at most one
 		const growth: number[] = [];
 		for (let window = 0; window < 2; window++) {
 			const before = await settledRss();
