@@ -121,7 +121,9 @@ function elfInfo(file) {
 
 // The CPU type, rpaths, loaded libraries, and minimum macOS version of a Mach-O file.
 function machoInfo(file) {
-	const out = execFileSync('llvm-objdump', ['--macho', '--private-headers', file], {
+	// Apple's objdump is LLVM's; elsewhere, GNU objdump can't read Mach-O
+	const objdump = process.platform === 'darwin' ? 'objdump' : 'llvm-objdump';
+	const out = execFileSync(objdump, ['--macho', '--private-headers', file], {
 		encoding: 'utf8',
 	});
 	const commands = out.split(/\nLoad command \d+\n/);
