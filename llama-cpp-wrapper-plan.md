@@ -434,16 +434,37 @@ Wire and test each requirement, in this order (each is small, because the mechan
 
 - Parity test against `llama-server`; the acceptance suite with real models; the sanitizer and lifecycle stress suites; memory-return checks.
 
+> **Status: done in the Linux sandbox (clean after seven review rounds); to repeat on macOS.**
+>
+> - `test/native/parity.test.ts` compares the addon with `llama-server` built from the same submodule: greedy chat, seeded sampling with DRY, a tool call, a schema-constrained completion, and token counts.
+> - `test/stress/lifecycle.test.ts` (`npm run test:stress`) runs load → generate → close cycles, closes during prompt processing and generation, cancels loads at random points, and drops engines without closing them; it checks that RSS returns to its baseline after the cycles, and that dropped engines' threads end.
+> - `scripts/test-sanitized.mjs` (`npm run test:asan`, `test:tsan`, `test:ubsan`) builds with the sanitizer, runs the native and stress suites with its runtime preloaded into Node, and restores the release build. All three passed on Linux arm64 (GCC 15, lavapipe), TSan with an empty suppressions file; TSan's last run here, after two tests moved into child processes, ran out of the 4 GB sandbox's memory, so it's to repeat on a larger machine. The races TSan found in llama.cpp are fixed by patches 8–12 (listed under "Upstream patches"), and child-process tests cover concurrent projector loads and two models sharing one GPU.
+> - `test/acceptance/acceptance.test.ts` (`npm run test:acceptance`, configured by `LLAMA_CPP_WRAPPER_ACCEPTANCE`) checks real models' tool calls, reasoning, named effort levels, MTP (with a bundled MTP head, and with a separate draft file; drafts accepted, output unchanged, close while drafting), multimodal input, and prefix reuse on SWA and hybrid models. It passed here with Qwen3.5 2B and Gemma 4 E2B (with its MTP file). Named effort levels need a model whose template uses them (e.g. gpt-oss), and the SWA comparison without checkpoints didn't fit in this machine's memory.
+> - TODO: run the suites, the acceptance suite and ASan/UBSan on macOS (Metal), and on real NVIDIA and AMD or Intel GPUs; report engines' native memory to V8 (`napi_adjust_external_memory`), so dropped engines are collected sooner.
+
 ### Phase 6 — Prebuilt binaries and distribution
 
 - CI matrix on native runners: darwin-arm64 (Metal), linux-x64 (Vulkan), linux-arm64 (Vulkan), each uploading its `prebuilds/<platform>/` directory. A CI job also builds with `--cuda` on Linux x64 to keep the from-source CUDA path working, without publishing it.
 - A release job assembles every platform into one package, runs `check-prebuilds.mjs` and the packaging smoke tests, then publishes. A from-source build on FreeBSD is tested in CI if a runner is available, but nothing is published for it.
+
+> **Status: implemented (clean after seven review rounds); not yet run on GitHub.**
+>
+> - `ci.yml` builds and tests on macOS arm64 and Linux x64/arm64 (Linux in a GPU-less runner: build, unit tests, and the no-GPU failure), checks that release builds compile against the pinned Vulkan headers, and builds the CUDA backend from source on pushes to main.
+> - `release.yml` runs on `v*` tags: it checks the tag against `package.json`, builds each platform (Linux in `manylinux_2_28` against pinned Vulkan-Headers), checks `NoGpuError` without a Vulkan loader, assembles the package, checks `THIRD_PARTY_LICENSES` is current, runs `check-prebuilds.mjs` (completeness, self-containment, glibc/libstdc++/macOS version floors) and `smoke-test.mjs`, and publishes (pre-releases under `next`).
+> - `test/scripts/workflows.test.ts` parses each workflow strictly and snapshots it, since this repository's files have been corrupted by a faulty mount before.
+> - No FreeBSD runner was available, so there's no FreeBSD build.
 
 ### Phase 7 — Upstream tracking
 
 - `scripts/bump-llama-cpp.mjs`: move the submodule to a new release tag, rebuild, run the unit, integration, and parity tests.
 - A scheduled CI job builds against llama.cpp `master` nightly and opens an issue when the bridge breaks, and another opens a bump PR for each new llama.cpp release tag. Target: a release within days of an upstream tag that adds something needed.
 - `README.md` documents the "Adding a feature" order and the internal seams the bridge depends on.
+
+> **Status: implemented (clean after seven review rounds); the workflows haven't run on GitHub yet.**
+>
+> - `scripts/bump-llama-cpp.mjs <tag>` moves the submodule, works out each patch's state with `scripts/patches.mjs` (upstream, broken, applied, pending), regenerates `THIRD_PARTY_LICENSES`, rebuilds, and runs the tests.
+> - `upstream.yml` builds llama.cpp `master` nightly (skipping patches master already has) and keeps an `upstream-break` issue; and keeps one bump pull request for the latest release tag, which isn't replaced while it holds someone else's unmerged commits (a `bump-blocked` issue says so when no pull request shows it), with `bump-failed` issues for failed bumps.
+> - The bump pull requests need the repository setting "Allow GitHub Actions to create and approve pull requests".
 
 ## Open questions
 
