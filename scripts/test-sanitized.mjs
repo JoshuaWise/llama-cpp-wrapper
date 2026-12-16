@@ -71,16 +71,20 @@ function signalGroup(child, signal) {
 // The command running now, in a process group of its own, which a SIGINT, SIGTERM or SIGHUP is forwarded to.
 let current = null;
 let interrupted = null;
+let interruptedAt = 0;
 let restoring = false;
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 	process.on(signal, () => {
-		// the first signal stops the build or tests, which skips to the restore; a second one stops the restore too
+		// The first signal stops the build or tests, which skips to the restore; a second one stops the restore too. A
+		// repeat within a second is the same one twice: npm forwards the terminal's Ctrl-C to a script that also got it.
+		if (interrupted && Date.now() - interruptedAt < 1000) return;
 		if (interrupted) {
 			if (current) signalGroup(current, 'SIGKILL');
 			console.error(RESTORE_HINT);
 			process.exit(128 + os.constants.signals[signal]);
 		}
 		interrupted = signal;
+		interruptedAt = Date.now();
 		if (restoring)
 			console.error(
 				'test-sanitized: restoring the release build; signal again to stop it'
@@ -202,7 +206,10 @@ try {
 	const restored = await run(process.execPath, [
 		buildScript,
 		...(hadServer ? ['--server'] : []),
-	]);
+	]).catch((err) => {
+		console.error(`test-sanitized: ${err.message}`);
+		return 1;
+	});
 	if (restored !== 0) {
 		console.error(RESTORE_HINT);
 		status = restored;

@@ -504,7 +504,8 @@ describe('video without ffmpeg (SmolVLM)', () => {
 describe('concurrent projector loads (SmolVLM)', () => {
 	it("leave mtmd's logging working", () => {
 		// measuring a projector's memory used to swap mtmd's process-wide logger out and back, so two loads at once could
-		// leave it silenced; a later load must still log its projector (TSan also sees a race on the logger)
+		// silence one of them, or let the measurement log; each real load logs its projector exactly once (TSan also sees
+		// a race on the logger)
 		const options = {
 			model: models.smolvlm,
 			mmproj: models.smolvlmMmproj,
@@ -519,8 +520,6 @@ describe('concurrent projector loads (SmolVLM)', () => {
 					const engines = await Promise.all([0, 1].map(() => loadEngine(${JSON.stringify(options)})));
 					await Promise.all(engines.map((e) => e.close()));
 				}
-				console.error('MARKER');
-				await (await loadEngine(${JSON.stringify(options)})).close();
 			})();
 		`;
 		const child = spawnSync(process.execPath, ['-e', script], {
@@ -531,85 +530,88 @@ describe('concurrent projector loads (SmolVLM)', () => {
 			status: child.status,
 			stderr: child.status === 0 ? '' : child.stderr,
 		}).toEqual({ status: 0, stderr: '' });
-		const after = child.stderr.slice(child.stderr.indexOf('MARKER'));
-		expect(after).toContain('MARKER');
-		expect(after).toMatch(/load_hparams: projector: +idefics3/);
+		expect(child.stderr.match(/load_hparams: projector: +idefics3/g)?.length).toBe(6);
 	});
 });
 
 describe('two models on one GPU', () => {
-	it('process a first prompt while the other processes a prompt', async () => {
-		// the second model's first prompt compiles matrix-multiplication pipelines the first model hasn't used, while the
+	it('process a first prompt while the other processes a prompt', () => {
+		// The second model's first prompt compiles matrix-multiplication pipelines the first model hasn't used, while the
 		// first chooses among its own for each batch of its prompt (single-token decoding uses other kernels); TSan sees
-		// any device state those compilations rewrite
-		const busy = await loadEngine({
+		// any device state those compilations rewrite. In a process of its own: the device, and the pipelines compiled on
+		// it, outlive engines.
+		const busyOptions = {
 			model: models.qwen3,
 			contextSize: 2048,
 			parallel: 1,
 			// a prompt in many batches, with progress reported after each
 			args: [...quiet, '-b', '16', '-ub', '16'],
-		});
-		const other = await loadEngine({
+		};
+		const otherOptions = {
 			model: models.smolvlm,
 			contextSize: 2048,
 			parallel: 1,
 			args: quiet,
-		});
+		};
 		const prompt = Array.from(
 			{ length: 60 },
 			(_, i) => `Fact ${i}: the number ${i} is ${i % 2 ? 'odd' : 'even'}.`
 		).join(' ');
-		let stop = false;
-		let midPrompt = () => {};
-		const busyMidPrompt = new Promise<void>((resolve) => (midPrompt = resolve));
-		// the busy engine processes prompts until the second model has replied
-		const processing = (async () => {
-			while (!stop) {
-				await busy.request(
-					'chat_completions',
-					{
-						messages: [{ role: 'user', content: prompt }],
-						max_tokens: 1,
-						cache_prompt: false,
-						stream: true,
-						return_progress: true,
-						...noThinking,
-					},
-					{
-						onChunk: (chunk) => {
-							if (
-								typeof chunk === 'object'
-								&& chunk !== null
-								&& 'prompt_progress' in chunk
-							)
-								midPrompt();
-						},
+		const busyRequest = {
+			messages: [{ role: 'user', content: prompt }],
+			max_tokens: 1,
+			cache_prompt: false,
+			stream: true,
+			return_progress: true,
+			...noThinking,
+		};
+		const otherRequest = {
+			messages: [{ role: 'user', content: 'Say hi to everyone in the room.' }],
+			max_tokens: 4,
+			ignore_eos: true,
+			temperature: 0,
+		};
+		const script = `
+			const { loadEngine } = require(${JSON.stringify(path.resolve('dist/index'))});
+			(async () => {
+				const busy = await loadEngine(${JSON.stringify(busyOptions)});
+				const other = await loadEngine(${JSON.stringify(otherOptions)});
+				let stop = false;
+				let midPrompt = () => {};
+				const busyMidPrompt = new Promise((resolve) => (midPrompt = resolve));
+				// the busy engine processes prompts until the second model has replied
+				const processing = (async () => {
+					while (!stop) {
+						await busy.request('chat_completions', ${JSON.stringify(busyRequest)}, {
+							onChunk: (chunk) => {
+								if (typeof chunk === 'object' && chunk !== null && 'prompt_progress' in chunk) midPrompt();
+							},
+						});
 					}
-				);
-			}
-		})();
-		try {
-			await Promise.race([
-				busyMidPrompt,
-				processing.then(() =>
-					Promise.reject(new Error('the busy engine stopped'))
-				),
-			]);
-			const reply = await other.chat({
-				messages: [{ role: 'user', content: 'Say hi to everyone in the room.' }],
-				max_tokens: 4,
-				ignore_eos: true,
-				temperature: 0,
+				})();
+				await Promise.race([busyMidPrompt, processing.then(() => Promise.reject(new Error('the busy engine stopped')))]);
+				const reply = await other.chat(${JSON.stringify(otherRequest)});
+				stop = true;
+				await processing;
+				await other.close();
+				await busy.close();
+				console.log(JSON.stringify({ tokens: reply.usage && reply.usage.completion_tokens }));
+			})().catch((err) => {
+				console.error(err);
+				process.exit(1);
 			});
-			expect(reply.usage?.completion_tokens).toBe(4);
-			stop = true;
-			await processing;
-		} finally {
-			stop = true;
-			await Promise.allSettled([processing]);
-			await other.close();
-			await busy.close();
-		}
+		`;
+		const child = spawnSync(process.execPath, ['-e', script], {
+			encoding: 'utf8',
+			timeout: 600_000,
+		});
+		expect({
+			status: child.status,
+			stderr: child.status === 0 ? '' : child.stderr,
+		}).toEqual({ status: 0, stderr: '' });
+		expect(JSON.parse(child.stdout.trim().split('\n').pop() ?? '')).toEqual({
+			tokens: 4,
+		});
 	});
 });
 
