@@ -11,6 +11,10 @@ const usage =
 	+ 'Jest arguments) with the sanitizer runtime loaded into Node, then restores the default release build (with\n'
 	+ 'llama-server if it was built; other build options are not restored).';
 
+// On macOS the runtime removes itself from DYLD_INSERT_LIBRARIES at startup unless told not to, and the tests' child
+// processes would then start without it.
+const keepPreload = process.platform === 'darwin' ? ':strip_env=0' : '';
+
 // The runtime library each sanitizer needs loaded before Node starts (Node itself isn't instrumented), and its
 // options. UBSan's runtime is linked into the instrumented libraries themselves.
 const SANITIZERS = {
@@ -23,7 +27,7 @@ const SANITIZERS = {
 		// of megabytes (with a software Vulkan driver, the GPU buffers too), and the default quarantine would hold the
 		// previous engine's on top of the next one's.
 		env: {
-			ASAN_OPTIONS: `detect_leaks=0:abort_on_error=1:quarantine_size_mb=32:malloc_context_size=10`,
+			ASAN_OPTIONS: `detect_leaks=0:abort_on_error=1:quarantine_size_mb=32:malloc_context_size=10${keepPreload}`,
 		},
 	},
 	thread: {
@@ -32,7 +36,7 @@ const SANITIZERS = {
 				? 'libclang_rt.tsan_osx_dynamic.dylib'
 				: 'libtsan.so',
 		env: {
-			TSAN_OPTIONS: `suppressions=${path.join(root, 'test', 'tsan.supp')}:halt_on_error=1:report_signal_unsafe=0:ignore_noninstrumented_modules=1`,
+			TSAN_OPTIONS: `suppressions=${path.join(root, 'test', 'tsan.supp')}:halt_on_error=1:report_signal_unsafe=0:ignore_noninstrumented_modules=1${keepPreload}`,
 		},
 	},
 	undefined: {

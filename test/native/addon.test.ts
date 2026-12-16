@@ -139,7 +139,14 @@ describe('native addon', () => {
 						/cmd LC_RPATH\n.*\n\s*path (\S+)/g
 					),
 				];
-				expect(rpaths.map((m) => m[1])).toEqual(['@loader_path']);
+				// a sanitizer build also finds the sanitizer's runtime the way clang links it
+				const runtime = process.env.DYLD_INSERT_LIBRARIES;
+				const sanitizerRpaths = runtime
+					? ['@executable_path', path.dirname(runtime)]
+					: [];
+				expect(
+					rpaths.map((m) => m[1]).filter((p) => !sanitizerRpaths.includes(p))
+				).toEqual(['@loader_path']);
 			} else {
 				const dynamic = inspect('readelf', ['-d', file]);
 				expect(
