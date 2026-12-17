@@ -293,6 +293,9 @@ for (const [kind, model] of prefixReuseModels) {
 					});
 				}
 				const positions = await namedPositions(engine);
+				// a sliding-window checkpoint is restored to the position before its last token
+				const restored = (position: number) =>
+					kind === 'swa' ? position - 1 : position;
 				expect(positions.system).toBe(await expectedPosition(engine, request, 0));
 				expect(positions.result).toBe(
 					await expectedPosition(engine, request, resultIndex - 1)
@@ -308,7 +311,7 @@ for (const [kind, model] of prefixReuseModels) {
 					checkpoints: [{ after_message: 0, name: 'system' }],
 				});
 				expect(afterPrune.timings?.cache_n).toBeGreaterThanOrEqual(
-					positions.result
+					restored(positions.result)
 				);
 
 				// compaction: a summary replaces the history
@@ -324,7 +327,7 @@ for (const [kind, model] of prefixReuseModels) {
 					checkpoints: [],
 				});
 				expect(compacted.timings?.cache_n).toBeGreaterThanOrEqual(
-					positions.system
+					restored(positions.system)
 				);
 			} finally {
 				await engine.close();
