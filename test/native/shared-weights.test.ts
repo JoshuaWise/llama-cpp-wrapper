@@ -537,6 +537,23 @@ describe('process integration of shared weights', () => {
 		expect(result.error).toMatch(/--override-kv/);
 	});
 
+	it('loads no projector of its own from the environment', () => {
+		const child = inChild(
+			`
+			const owner = new addon.Engine();
+			const ownerMeta = JSON.parse(await owner.load(['-m', ${JSON.stringify(models.smolvlm)}, '-c', '1024', '-np', '1', ...${JSON.stringify(quiet)}]));
+			const sibling = new addon.Engine();
+			const siblingMeta = JSON.parse(await sibling.load(${JSON.stringify(siblingArgs)}, owner));
+			await sibling.close();
+			await owner.close();
+			console.log(JSON.stringify({ owner: ownerMeta.modalities.image, sibling: siblingMeta.modalities.image }));
+		`,
+			[],
+			{ LLAMA_ARG_MMPROJ: models.smolvlmMmproj }
+		);
+		expect(JSON.parse(child.last)).toEqual({ owner: true, sibling: false });
+	});
+
 	it("keeps the log level of an engine's args", () => {
 		// the environment and config files are parsed for the comparison too, which sets the log level
 		const child = inChild(`
