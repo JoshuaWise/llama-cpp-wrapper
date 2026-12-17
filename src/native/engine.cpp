@@ -96,7 +96,7 @@ class engine_core {
     // Loads the model, or creates a context on the shared weights if given; runs on the load thread. Returns the
     // engine's metadata as JSON.
     std::variant<std::string, engine_error> load(const std::vector<std::string> & args,
-                                                 const std::optional<shared_weights> & weights);
+                                                 std::optional<shared_weights> weights);
 
     // Marks the engine closing, so that loads and requests are refused from now on, and stops a running load and the
     // in-flight requests. Returns the requests, which close() joins. Idempotent.
@@ -150,7 +150,7 @@ std::string meta_json(const server_context_meta & meta, const common_params & pa
 }
 
 std::variant<std::string, engine_error> engine_core::load(const std::vector<std::string> & args,
-                                                       const std::optional<shared_weights> & weights) {
+                                                       std::optional<shared_weights> weights) {
     backend_acquire();
     holds_backend = true;
     register_exit_handler(); // after the GPU driver loaded, so that this exit handler runs before the driver's
@@ -582,11 +582,20 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
                                                         : "the engine whose weights to share isn't loaded"}));
                 return deferred.Promise();
             }
-            if (!owner->core->params.lora_adapters.empty() || !owner->core->params.control_vectors.empty()) {
+            const common_params & shared = owner->core->params;
+            if (!shared.lora_adapters.empty() || !shared.control_vectors.empty()) {
                 // they apply to a context, not to the weights, so the engine would run without them
                 deferred.Reject(make_error(env, {400, "invalid_request_error",
                                                  "an engine loaded with --lora or --control-vector can't share its "
                                                  "weights"}));
+                return deferred.Promise();
+            }
+            if (shared.rope_scaling_type != LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED || shared.rope_freq_scale != 0.0f ||
+                shared.yarn_orig_ctx != 0) {
+                // RoPE scaling applies to a context too, and YaRN's writes a training context size into the model,
+                // from which another context's scaling can't be derived again
+                deferred.Reject(make_error(env, {400, "invalid_request_error",
+                                                 "an engine loaded with RoPE scaling can't share its weights"}));
                 return deferred.Promise();
             }
             weights = shared_weights{owner->core->model, owner->core->params.model.path};
@@ -618,7 +627,8 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
         auto run = [core = core.get(), tsfn, args = std::move(args), weights = std::move(weights)]() mutable {
             load_result result;
             try {
-                result = core->load(args, weights);
+                // moved, so that a failed load holds no reference to the weights once it's reported
+                result = core->load(args, std::move(weights));
             } catch (const std::exception & e) {
                 result = engine_error{500, "server_error", e.what()};
             }

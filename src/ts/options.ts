@@ -8,10 +8,12 @@ export interface EngineOptions {
 	// -m: the GGUF model file
 	readonly model?: string;
 	// A loaded engine whose model to use, instead of loading one: the new engine gets its own context and slots on the
-	// same weights, with no second copy of them. Settings of the model itself (-m, --mmproj, --lora, speculative
-	// decoding, placement, ...) are rejected, as the model is already loaded with that engine's. Either engine can be
-	// closed first; the weights are freed with the last engine that uses them. A utility engine may want
-	// `--cache-ram 0` (no prompt cache of its own) and `--no-warmup` (created faster).
+	// same weights, with no second copy of them. It inherits none of that engine's other settings (template, sampling
+	// defaults, alias, projector, speculative decoding, ...). Settings of the model itself (-m, --mmproj, --lora,
+	// speculative decoding, placement, RoPE scaling, ...) are rejected unless the environment or llama.cpp's config
+	// files set them, as for that engine. Either engine can be closed first; the weights are freed with the last
+	// engine that uses them. A utility engine may want `--cache-ram 0` (no prompt cache of its own) and `--no-warmup`
+	// (created faster).
 	readonly weightsFrom?: Engine;
 	// -c: context size in tokens, shared by all slots (0: the model's training context, except with weightsFrom, which
 	// needs a context size: this or --kv-unified-per-slot)

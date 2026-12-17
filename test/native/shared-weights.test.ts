@@ -186,24 +186,23 @@ describe('an engine on another engine’s weights', () => {
 			const idle = await loadEngine(sibling(main));
 			const expected = text(await idle.chat(short));
 			await idle.close();
-			let generating = true;
+			// a generation without end, stopped once the sibling has answered
+			const stop = new AbortController();
 			let started: () => void = () => {};
 			const firstToken = new Promise<void>((resolve) => (started = resolve));
 			const generation = main.chat(
 				ask('Tell me a very long story about a dragon.', {
-					max_tokens: 300,
+					max_tokens: 100_000,
 					ignore_eos: true,
 				}),
-				{ onChunk: () => started() }
+				{ signal: stop.signal, onChunk: () => started() }
 			);
-			void generation.finally(() => (generating = false));
 			await firstToken;
 			const utility = await loadEngine(sibling(main));
 			const answer = text(await utility.chat(short));
-			const created = generating;
+			stop.abort();
+			await expect(generation).rejects.toBeInstanceOf(AbortError);
 			await utility.close();
-			expect((await generation).usage?.completion_tokens).toBe(300);
-			expect(created).toBe(true);
 			expect(answer).toBe(expected);
 		} finally {
 			await main.close();
@@ -223,9 +222,12 @@ describe('an engine on another engine’s weights', () => {
 		// the sibling closes while the owner generates
 		let main = await loadEngine(owner);
 		let utility = await loadEngine(sibling(main));
-		let generation = main.chat(long);
+		let chunks = 0;
+		let generation = main.chat(long, { onChunk: () => chunks++ });
 		await utility.close();
+		const whenClosed = chunks;
 		expect((await generation).usage?.completion_tokens).toBe(300);
+		expect(whenClosed).toBeLessThan(chunks);
 		expect(text(await main.chat(short)).length).toBeGreaterThan(0);
 
 		// the owner closes while the sibling generates; the weights stay until the sibling closes
@@ -402,6 +404,22 @@ describe('an engine whose adapters apply per context', () => {
 		} finally {
 			await main.close();
 			fs.rmSync(dir, { recursive: true });
+		}
+	});
+});
+
+describe('an engine loaded with RoPE scaling', () => {
+	it('keeps its weights to itself', async () => {
+		const main = await loadEngine({
+			...owner,
+			ropeScaling: { type: 'yarn', factor: 2 },
+		});
+		try {
+			const error = await loadEngine(sibling(main)).catch((e: unknown) => e);
+			expect(error).toMatchObject({ status: 400, type: 'invalid_request_error' });
+			expect(String(error)).toMatch(/RoPE scaling can't share its weights/);
+		} finally {
+			await main.close();
 		}
 	});
 });

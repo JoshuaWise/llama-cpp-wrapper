@@ -388,6 +388,7 @@ Status: done (patch 0015).
 - Projector and speculative settings from the environment or config files are cleared on a sibling, so that it never loads models of its own.
 - The environment and config files are parsed first, so that the sibling's own args set the process-wide state parsing sets (the log level).
 - Failed and aborted loads let go of the weights at once; the model's shared owner is allocated before the context gives it up, so an allocation failure can't free a model in use.
+- An engine loaded with RoPE scaling can't be shared either: its context with YaRN scaling wrote a training context size into the model, from which a sibling's scaling can't be derived again.
 - An engine loaded with `--lora` or `--control-vector` can't be shared: both apply to a context, so a sibling would silently run without them.
 - On lavapipe, device memory is the process's own host memory, and its free memory counts what the allocator keeps after a free as used; the tests measure device memory in use plus RSS around each close.
 - On lavapipe with Qwen3.5 2B (Q8_0 KV), the owner loads in 2.0 s and takes 2027 MiB; a two-slot 4096-token sibling takes 560–570 ms, mostly llama.cpp's warm-up decode, and 84 MiB; a second full load of the cached file takes 1.2 s.

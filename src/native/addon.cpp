@@ -20,7 +20,8 @@ static Napi::Value ping(const Napi::CallbackInfo & info) {
     return result;
 }
 
-// The memory of each GPU device, in bytes: [{ name, free, total }]. Tests use it to check where weights live.
+// The memory of each GPU device, in bytes: [{ name, free, total }]. Tests use it to check where weights live. With no
+// engine loaded, each call loads the backends and frees them again.
 static Napi::Value device_memory(const Napi::CallbackInfo & info) {
     struct backend_reference {
         backend_reference() { backend_acquire(); }

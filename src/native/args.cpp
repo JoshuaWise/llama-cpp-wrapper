@@ -144,8 +144,10 @@ std::optional<args_error> parse_engine_args(const std::vector<std::string> & arg
                               false};
         }
         params.model.path = *shared_model;
-        // set by the environment or a config file, these would load models of the engine's own
+        // set by the environment or a config file, these would load models or adapters of the engine's own
         const common_params defaults{};
+        params.lora_adapters.clear();
+        params.control_vectors.clear();
         params.mmproj = defaults.mmproj;
         params.speculative.types = defaults.speculative.types;
         params.speculative.draft.mparams = defaults.speculative.draft.mparams;
