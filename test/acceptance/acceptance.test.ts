@@ -158,7 +158,8 @@ for (const [name, model] of Object.entries(config.chat ?? {})) {
 // Hybrid and sliding-window models can extend their cache but can't roll it back, except to a context checkpoint
 // (taken at the start of the last user message). A sliding-window cache keeps one batch of positions (-ub, 512 by
 // default) beyond its window, and editing a long last message (about 770 tokens with the reply) rolls back further
-// than that, so without checkpoints the whole history would be re-evaluated. (A larger -ub in "args" weakens the test.)
+// than that, so without checkpoints the whole history would be re-evaluated. (A larger -ub in "args" weakens the test,
+// and fails the named-checkpoint one, as do -c and --ctx-checkpoints.)
 const prefixReuseModels: ReadonlyArray<readonly [string, string | undefined]> = [
 	['hybrid', config.hybrid],
 	['swa', config.swa],
@@ -342,7 +343,7 @@ for (const [kind, model] of prefixReuseModels) {
 				args: extraArgs,
 			});
 			try {
-				// apart: on unified memory, a buffer can count in both
+				// device and resident memory apart: on unified memory a buffer can count in both
 				const memory = () => ({
 					device: native()
 						.deviceMemory()
