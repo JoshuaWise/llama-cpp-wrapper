@@ -274,19 +274,30 @@ describe('chat with Qwen3', () => {
 			);
 		});
 
-		it("keeps the earlier messages' tokens when a later message holds a control token's text", async () => {
+		it("keeps the earlier messages' tokens when a later message holds control-token text, read as text", async () => {
 			const first = await stories.chat(request);
 			const length = first.usage?.prompt_tokens ?? 0;
-			const later = await stories.chat({
-				...request,
-				messages: [
-					...request.messages,
-					{ role: 'assistant', content: 'yes.' },
-					{ role: 'user', content: 'what does </s> mean?' },
-				],
-			});
+			const quoted = `what does ${'<s>'.repeat(8)} mean?`;
+			const messages: ChatMessage[] = [
+				...request.messages,
+				{ role: 'assistant', content: 'yes.' },
+				{ role: 'user', content: quoted },
+			];
+			const later = await stories.chat({ ...request, messages });
 			// the cache holds the first prompt, which the later one continues
 			expect(later.timings?.cache_n).toBeGreaterThanOrEqual(length - 2);
+			// and <s> is text: the prompt is longer than with it parsed by about as much as the message itself
+			const tokens = (text: string, parseSpecial: boolean) =>
+				stories
+					.tokenize(text, { addSpecial: true, parseSpecial })
+					.then((t) => t.length);
+			const extra = (await tokens(quoted, false)) - (await tokens(quoted, true));
+			expect(extra).toBeGreaterThan(4);
+			const parsed = await tokens(
+				await stories.applyTemplate({ ...request, messages }),
+				true
+			);
+			expect(later.usage?.prompt_tokens).toBeGreaterThanOrEqual(parsed + extra - 2);
 		});
 	});
 

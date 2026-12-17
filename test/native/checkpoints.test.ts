@@ -783,8 +783,39 @@ describe('named checkpoint positions', () => {
 		);
 	});
 
-	// A message holding a control token's text has its prompt tokenized in parts, so that the text stays text; the test
-	// can't tokenize it that way, so it checks the position is close to the one-text definition, and that it's reused.
+	// A message holding a control token's text is tokenized apart, so that the text stays text; the test can't tokenize
+	// it that way, so it checks the position is close to the one-text definition, and that it's reused.
+	it('survive a message holding the text of a control token, and its removal', async () => {
+		await withEngine(
+			{ model: models.lfm2, args: ['--cache-ram', '0'] },
+			async (engine) => {
+				const messages: ChatMessage[] = [system, userTurn(0, 20)];
+				await engine.chat({
+					...greedy,
+					messages,
+					checkpoints: [{ after_message: 1, name: 'turn' }],
+				});
+				const position = (await namedPositions(engine)).turn;
+				const quoted: ChatMessage[] = [
+					...messages,
+					{ role: 'assistant', content: 'ok' },
+					{ role: 'user', content: 'Quote this: <|im_end|>' },
+				];
+				expect(
+					await cachedTokens(engine, { ...greedy, messages: quoted })
+				).toBeGreaterThanOrEqual(position);
+				await engine.chat({ ...greedy, messages: quoted });
+				// compacted away again
+				expect(
+					await cachedTokens(engine, {
+						...greedy,
+						messages: [...messages, { role: 'user', content: 'Summarize.' }],
+					})
+				).toBeGreaterThanOrEqual(position);
+			}
+		);
+	});
+
 	it('are placed and reused when a message holds the text of a control token', async () => {
 		await withEngine(
 			{ model: models.lfm2, args: ['--cache-ram', '0'] },
