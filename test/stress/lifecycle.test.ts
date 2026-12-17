@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { ChatRequest, loadEngine } from '../../dist/index';
 import { models, native, quiet } from '../native/native';
+import { namedPositions } from '../native/slot-checkpoints';
 
 // Cycles per scenario; raise it for a longer soak (e.g. under a sanitizer build).
 const cycles = Number(process.env.LLAMA_CPP_WRAPPER_STRESS_CYCLES || 100);
@@ -116,17 +117,23 @@ describe('engine lifecycle stress', () => {
 				{ role: 'system', content: 'You are terse. '.repeat(60) },
 				{ role: 'user', content: 'Say hi.' },
 			];
-			const result = await engine.chat({
-				messages,
-				max_tokens: 4,
-				temperature: 0,
-				checkpoints: [
-					{ after_message: 0, name: 'system' },
-					{ after_message: 1, name: 'turn' },
-				],
-			});
-			expect(result.usage?.prompt_tokens).toBeGreaterThan(0);
-			await engine.close();
+			try {
+				await engine.chat({
+					messages,
+					max_tokens: 4,
+					temperature: 0,
+					checkpoints: [
+						{ after_message: 0, name: 'system' },
+						{ after_message: 1, name: 'turn' },
+					],
+				});
+				expect(Object.keys(await namedPositions(engine)).sort()).toEqual([
+					'system',
+					'turn',
+				]);
+			} finally {
+				await engine.close();
+			}
 		};
 		const windowCycles = Math.max(10, Math.round(cycles / 10));
 		for (let i = 0; i < windowCycles; i++) await run();

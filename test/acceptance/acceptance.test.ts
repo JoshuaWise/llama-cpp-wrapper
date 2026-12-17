@@ -219,8 +219,9 @@ for (const [kind, model] of prefixReuseModels) {
 	});
 }
 
-// An agent's conversation: each turn a question, a tool call, its (long) result, and the model's answer, requested with
-// a name at the system message and one before the latest result.
+// An agent's conversation: each turn a question, a tool call, its result, and the model's answer, requested with a
+// name at the system message and one before the latest result. A result is longer than a sliding-window cache keeps,
+// so dropping it needs a checkpoint on every kind of model.
 for (const [kind, model] of prefixReuseModels) {
 	describeIf(model, kind)(`${kind} model named checkpoints`, () => {
 		it('keeps them past eviction, where the definition puts them, for a prune and a compaction', async () => {
@@ -270,7 +271,7 @@ for (const [kind, model] of prefixReuseModels) {
 						{
 							role: 'tool',
 							tool_call_id: id,
-							content: `${city}: ${'sunny, 21 C, light wind; '.repeat(30)}`,
+							content: `${city}: ${'sunny, 21 C, light wind; '.repeat(150)}`,
 						}
 					);
 					resultIndex = messages.length - 1;
@@ -301,7 +302,8 @@ for (const [kind, model] of prefixReuseModels) {
 					await expectedPosition(engine, request, resultIndex - 1)
 				);
 
-				// prune: the latest result is dropped from the history
+				// prune: the latest result is dropped from the history. Both reuses stop at the checkpoint, though the
+				// common prefix runs on through the next message's header.
 				const pruned = messages.map((m, i) =>
 					i === resultIndex ? { ...m, content: '(result pruned)' } : m
 				);
@@ -310,9 +312,7 @@ for (const [kind, model] of prefixReuseModels) {
 					messages: [...pruned, { role: 'user', content: 'And tomorrow?' }],
 					checkpoints: [{ after_message: 0, name: 'system' }],
 				});
-				expect(afterPrune.timings?.cache_n).toBeGreaterThanOrEqual(
-					restored(positions.result)
-				);
+				expect(afterPrune.timings?.cache_n).toBe(restored(positions.result));
 
 				// compaction: a summary replaces the history
 				const compacted = await engine.chat({
@@ -326,9 +326,7 @@ for (const [kind, model] of prefixReuseModels) {
 					],
 					checkpoints: [],
 				});
-				expect(compacted.timings?.cache_n).toBeGreaterThanOrEqual(
-					restored(positions.system)
-				);
+				expect(compacted.timings?.cache_n).toBe(restored(positions.system));
 			} finally {
 				await engine.close();
 			}
@@ -344,12 +342,14 @@ for (const [kind, model] of prefixReuseModels) {
 				args: extraArgs,
 			});
 			try {
-				// device memory in use plus resident memory (a software GPU's device memory is the process's own)
-				const memory = () =>
-					native()
+				// apart: on unified memory, a buffer can count in both
+				const memory = () => ({
+					device: native()
 						.deviceMemory()
-						.reduce((sum, d) => sum + d.total - d.free, 0)
-					+ process.memoryUsage().rss;
+						.reduce((sum, d) => sum + d.total - d.free, 0),
+					resident: process.memoryUsage().rss,
+				});
+				const MiB = (bytes: number) => (bytes / 1024 ** 2).toFixed(0);
 				const ask = (content: string): ChatRequest => ({
 					messages: [{ role: 'user', content }],
 					max_tokens: 32,
@@ -367,10 +367,10 @@ for (const [kind, model] of prefixReuseModels) {
 					args: ['--cache-ram', '0', ...extraArgs],
 				});
 				const created = performance.now() - start;
-				const cost = memory() - before;
+				const after = memory();
 				try {
 					console.log(
-						`${kind}: utility engine created in ${created.toFixed(0)} ms, ${(cost / 1024 ** 2).toFixed(0)} MiB`
+						`${kind}: utility engine created in ${created.toFixed(0)} ms, device +${MiB(after.device - before.device)} MiB, resident +${MiB(after.resident - before.resident)} MiB`
 					);
 					const [a, b, own] = await Promise.all([
 						utility.chat(ask('Name a color.')),
