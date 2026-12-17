@@ -103,7 +103,7 @@ class engine_core {
     std::vector<std::shared_ptr<request_state>> begin_close();
 
     // Stops and frees everything: cancels a running load, stops requests, terminates the loop, joins those threads,
-    // and frees the model and its contexts. Runs once, on the close thread or (at environment teardown) the main
+    // and frees its context, and the model if this engine was the last on it. Runs once, on the close thread or (at environment teardown) the main
     // thread.
     void close();
 

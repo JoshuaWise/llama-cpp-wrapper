@@ -16,7 +16,7 @@ export interface EngineOptions {
 	// (created faster).
 	readonly weightsFrom?: Engine;
 	// -c: context size in tokens, shared by all slots (0: the model's training context, except with weightsFrom, which
-	// needs a context size: this or --kv-unified-per-slot)
+	// needs a context size: this, nonzero, or --kv-unified-per-slot without -c 0)
 	readonly contextSize?: number;
 	// -ctk / -ctv: KV cache data types, e.g. "q8_0"
 	readonly cacheTypeK?: string;

@@ -324,6 +324,12 @@ describe('an engine on another engine’s weights', () => {
 				]);
 				expect(String(error)).toMatch(/needs a context size \(a nonzero -c/);
 			}
+			// a control vectors' layer range does nothing without them
+			await (
+				await loadEngine(
+					sibling(main, { args: ['--control-vector-layer-range', '1', '2'] })
+				)
+			).close();
 			// args win over the shorthand, -c 0's other effect included
 			const overridden = await loadEngine(
 				sibling(main, { contextSize: 0, args: ['-c', '1024'] })

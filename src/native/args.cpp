@@ -66,8 +66,8 @@ static std::vector<std::pair<const char *, std::string>> model_settings(const co
     for (const auto & adapter : params.lora_adapters) {
         lora += adapter.path + '*' + std::to_string(adapter.scale) + '\n';
     }
-    std::string control_vectors = std::to_string(params.control_vector_layer_start) + '-' +
-                                  std::to_string(params.control_vector_layer_end) + '\n';
+    // the layer range does nothing without vectors
+    std::string control_vectors;
     for (const auto & vector : params.control_vectors) {
         control_vectors += vector.fname + '*' + std::to_string(vector.strength) + '\n';
     }
