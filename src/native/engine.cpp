@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <system_error>
@@ -48,6 +49,12 @@ struct request_state {
     std::thread thread;
 };
 
+// A loaded model that another engine shares, and the path it was loaded from.
+struct shared_weights {
+    std::shared_ptr<llama_model> model;
+    std::string path;
+};
+
 // The response of a request that stopped early: cancelled by the caller, or stopped by the engine closing.
 route_response stopped_response(const request_state & request) {
     if (request.engine_closing && !request.cancelled) {
@@ -57,15 +64,18 @@ route_response stopped_response(const request_state & request) {
 }
 
 /*
- * An engine: one loaded model served by llama.cpp's server engine (server_context + server_routes), with a loop
- * thread, a load thread, one thread per request, and a close thread. Every thread except the close thread is joined
- * by close(); the close thread, by the main thread. The object outlives all of them: it's owned by the environment's
- * registry until its close completes.
+ * An engine: one model served by llama.cpp's server engine (server_context + server_routes), with a loop thread, a
+ * load thread, one thread per request, and a close thread. Every thread except the close thread is joined by close();
+ * the close thread, by the main thread. The object outlives all of them: it's owned by the environment's registry
+ * until its close completes. The model is shared by the engine that loaded it and the engines created on its weights,
+ * and freed by the last of them to close.
  */
 class engine_core {
   public:
-    // Loads the model; runs on the load thread. Returns the engine's metadata as JSON.
-    std::variant<std::string, engine_error> load(const std::vector<std::string> & args);
+    // Loads the model, or creates a context on the shared weights if given; runs on the load thread. Returns the
+    // engine's metadata as JSON.
+    std::variant<std::string, engine_error> load(const std::vector<std::string> & args,
+                                                 const std::optional<shared_weights> & weights);
 
     // Marks the engine closing, so that loads and requests are refused from now on, and stops a running load and the
     // in-flight requests. Returns the requests, which close() joins. Idempotent.
@@ -89,8 +99,10 @@ class engine_core {
     bool close_started = false;
     std::vector<Napi::Promise::Deferred> close_waiters;
 
-    // Written by the load thread before the engine becomes ready; read by the request and close threads after.
+    // Written by the load thread before the engine becomes ready; read by the request and close threads after, and
+    // by the main thread under the mutex while the engine is ready.
     common_params params;
+    std::shared_ptr<llama_model> model;
     std::unique_ptr<server_context> ctx;
     std::unique_ptr<server_routes> routes;
 
@@ -116,14 +128,15 @@ std::string meta_json(const server_context_meta & meta, const common_params & pa
     return j.dump();
 }
 
-std::variant<std::string, engine_error> engine_core::load(const std::vector<std::string> & args) {
+std::variant<std::string, engine_error> engine_core::load(const std::vector<std::string> & args,
+                                                       const std::optional<shared_weights> & weights) {
     backend_acquire();
     holds_backend = true;
     register_exit_handler(); // after the GPU driver loaded, so that this exit handler runs before the driver's
     if (auto reason = gpu_unavailable_reason()) {
         return engine_error{500, "no_gpu_error", *reason};
     }
-    if (auto error = parse_engine_args(args, params)) {
+    if (auto error = parse_engine_args(args, params, weights ? &weights->path : nullptr)) {
         if (error->no_gpu) {
             return engine_error{400, "no_gpu_error", error->message};
         }
@@ -139,7 +152,10 @@ std::variant<std::string, engine_error> engine_core::load(const std::vector<std:
     params.load_progress_callback_user_data = this;
     ctx = std::make_unique<server_context>();
     routes = std::make_unique<server_routes>(params, *ctx);
-    if (!ctx->load_model(params)) {
+    if (weights) {
+        model = weights->model;
+    }
+    if (!ctx->load_model(params, model.get())) {
         routes.reset();
         ctx.reset();
         if (load_abort) {
@@ -148,8 +164,17 @@ std::variant<std::string, engine_error> engine_core::load(const std::vector<std:
         const std::string context =
             params.n_ctx == 0 ? "the model's training context size" : "context size " + std::to_string(params.n_ctx);
         return engine_error{500, "server_error",
-                            "failed to load model '" + params.model.path + "' with " + context +
-                                " (llama.cpp's log has the details)"};
+                            (model ? "failed to create a context on the weights of model '"
+                                   : "failed to load model '") +
+                                params.model.path + "' with " + context + " (llama.cpp's log has the details)"};
+    }
+    if (!model) {
+        // the model keeps llama.cpp's state alive while any engine (or a load about to start) shares it
+        backend_acquire();
+        model = std::shared_ptr<llama_model>(ctx->release_model(), [](llama_model * released) {
+            llama_model_free(released);
+            backend_release();
+        });
     }
     routes->update_meta(*ctx);
     std::string meta = meta_json(ctx->get_meta(), params);
@@ -211,6 +236,12 @@ void engine_core::close() {
     }
     routes.reset();
     ctx.reset();
+    {
+        // freed after the lock is released, if this engine was the model's last
+        std::shared_ptr<llama_model> released;
+        std::lock_guard<std::mutex> lock(mutex);
+        released = std::move(model);
+    }
     if (holds_backend) {
         backend_release();
         holds_backend = false;
@@ -227,6 +258,7 @@ struct env_data {
 // The instance data of one module instance: owns its env_data, which exit hooks reach through weak references.
 struct env_holder {
     std::shared_ptr<env_data> data;
+    Napi::FunctionReference engine_class;
 };
 
 env_data * env_engines(Napi::Env env) {
@@ -444,7 +476,9 @@ void close_all(env_data * data) {
 /*
  * The JS-facing Engine object:
  *   new Engine()
- *   load(args: string[]): Promise<string>       resolves with the metadata JSON
+ *   load(args: string[], weightsFrom?: Engine): Promise<string>
+ *                                                resolves with the metadata JSON; with weightsFrom, the engine shares
+ *                                                that loaded engine's model
  *   cancelLoad(): void
  *   request(route, body, onChunk?): { promise: Promise<{ status, body }>, cancel(): void }
  *   close(): Promise<void>                       idempotent
@@ -490,8 +524,36 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
             }
             args.push_back(arg.As<Napi::String>().Utf8Value());
         }
+        const engine_wrap * owner = nullptr;
+        if (!info[1].IsUndefined()) {
+            const auto * holder = env.GetInstanceData<env_holder>();
+            if (!info[1].IsObject() || !info[1].As<Napi::Object>().InstanceOf(holder->engine_class.Value())) {
+                throw Napi::TypeError::New(env, "load(args, weightsFrom): weightsFrom must be an Engine");
+            }
+            owner = Unwrap(info[1].As<Napi::Object>());
+        }
 
         auto deferred = Napi::Promise::Deferred::New(env);
+        std::optional<shared_weights> weights;
+        if (owner != nullptr) {
+            std::lock_guard<std::mutex> lock(owner->core->mutex);
+            if (owner->core->state != engine_state::ready) {
+                const bool closed =
+                    owner->core->state == engine_state::closing || owner->core->state == engine_state::closed;
+                deferred.Reject(make_error(env, {503, "unavailable_error",
+                                                 closed ? "the engine whose weights to share is closed"
+                                                        : "the engine whose weights to share isn't loaded"}));
+                return deferred.Promise();
+            }
+            if (!owner->core->params.lora_adapters.empty() || !owner->core->params.control_vectors.empty()) {
+                // they apply to a context, not to the weights, so the engine would run without them
+                deferred.Reject(make_error(env, {400, "invalid_request_error",
+                                                 "an engine loaded with --lora or --control-vector can't share its "
+                                                 "weights"}));
+                return deferred.Promise();
+            }
+            weights = shared_weights{owner->core->model, owner->core->params.model.path};
+        }
         {
             std::lock_guard<std::mutex> lock(core->mutex);
             if (core->state == engine_state::closing || core->state == engine_state::closed) {
@@ -516,10 +578,10 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
             core->state = engine_state::created;
             throw;
         }
-        auto run = [core = core.get(), tsfn, args = std::move(args)]() mutable {
+        auto run = [core = core.get(), tsfn, args = std::move(args), weights = std::move(weights)]() mutable {
             load_result result;
             try {
-                result = core->load(args);
+                result = core->load(args, weights);
             } catch (const std::exception & e) {
                 result = engine_error{500, "server_error", e.what()};
             }
@@ -748,8 +810,11 @@ void engine_init(Napi::Env env, Napi::Object exports) {
         std::lock_guard<std::mutex> lock(env_registry_mutex);
         env_registry.insert(data.get());
     }
-    env.SetInstanceData<env_holder, forget_env>(new env_holder{data});
+    auto * holder = new env_holder{data, {}};
+    env.SetInstanceData<env_holder, forget_env>(holder);
     env.AddCleanupHook([raw = data.get()] { close_all(raw); });
     install_exit_hooks(env, data);
-    exports.Set("Engine", engine_wrap::define(env));
+    Napi::Function engine_class = engine_wrap::define(env);
+    holder->engine_class = Napi::Persistent(engine_class);
+    exports.Set("Engine", engine_class);
 }

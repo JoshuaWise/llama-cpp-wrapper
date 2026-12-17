@@ -6,7 +6,7 @@ export interface RawRequest {
 	cancel(): void;
 }
 export interface RawEngine {
-	load(args: string[]): Promise<string>;
+	load(args: string[], weightsFrom?: object): Promise<string>;
 	cancelLoad(): void;
 	request(route: string, body: string, onChunk?: (chunk: string) => void): RawRequest;
 	close(): Promise<void>;
@@ -14,6 +14,7 @@ export interface RawEngine {
 export interface RawBinding {
 	readonly llamaCppBuild: string;
 	ping(): string[];
+	deviceMemory(): { name: string; free: number; total: number }[];
 	Engine: new () => RawEngine;
 }
 

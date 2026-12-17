@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { ChatRequest, loadEngine } from '../../dist/index';
-import { models, quiet } from '../native/native';
+import { models, native, quiet } from '../native/native';
 
 // Cycles per scenario; raise it for a longer soak (e.g. under a sanitizer build).
 const cycles = Number(process.env.LLAMA_CPP_WRAPPER_STRESS_CYCLES || 100);
@@ -47,6 +47,56 @@ describe('engine lifecycle stress', () => {
 			`RSS growth over two windows of ${cycles} cycles: ${growth.map((g) => g.toFixed(1)).join(', ')} MiB`
 		);
 		expect(Math.min(...growth)).toBeLessThan(Math.max(32, cycles * 0.25));
+	});
+
+	it(`creates and closes engines on a loaded engine's weights (after a warm-up, two windows of ${cycles} cycles)`, async () => {
+		const owner = await loadEngine(options);
+		try {
+			const turn = async () => {
+				const result = await owner.chat(story(4));
+				return {
+					prompt: result.usage?.prompt_tokens ?? 0,
+					cached: result.timings?.cache_n ?? 0,
+				};
+			};
+			await turn();
+			const run = async () => {
+				const sibling = await loadEngine({
+					...options,
+					model: undefined,
+					weightsFrom: owner,
+				});
+				await sibling.chat(story(8));
+				await sibling.close();
+			};
+			const freeDevice = () =>
+				native()
+					.deviceMemory()
+					.reduce((sum, device) => sum + device.free, 0)
+				/ 1024 ** 2;
+			for (let i = 0; i < 150; i++) await run();
+			const deviceBefore = freeDevice();
+			const growth: number[] = [];
+			for (let window = 0; window < 2; window++) {
+				const before = await settledRss();
+				for (let i = 0; i < cycles; i++) {
+					await run();
+					// the owner serves turns between siblings, from its own cache
+					if (i % 10 === 0) {
+						const { prompt, cached } = await turn();
+						expect(cached).toBe(prompt - 1);
+					}
+				}
+				growth.push((await settledRss()) - before);
+			}
+			console.log(
+				`RSS growth over two windows of ${cycles} sibling cycles: ${growth.map((g) => g.toFixed(1)).join(', ')} MiB`
+			);
+			expect(Math.min(...growth)).toBeLessThan(Math.max(32, cycles * 0.25));
+			expect(Math.abs(deviceBefore - freeDevice())).toBeLessThan(16);
+		} finally {
+			await owner.close();
+		}
 	});
 
 	it('closes during prompt processing and during generation', async () => {

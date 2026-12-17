@@ -14,7 +14,7 @@ import type {
 
 // The native addon's engine object (see src/native/engine.cpp).
 export interface NativeEngine {
-	load(args: string[]): Promise<string>;
+	load(args: string[], weightsFrom?: NativeEngine): Promise<string>;
 	cancelLoad(): void;
 	request(
 		route: string,
@@ -37,6 +37,9 @@ export interface RawRequestOptions {
 	readonly signal?: AbortSignal;
 	readonly onChunk?: (chunk: unknown) => void;
 }
+
+// The native engine of each Engine, for engines created on its weights.
+const nativeEngines = new WeakMap<Engine, NativeEngine>();
 
 interface RouteResponse {
 	readonly status: number;
@@ -72,6 +75,7 @@ export class Engine {
 	constructor(native: NativeEngine, meta: EngineMeta) {
 		this.native = native;
 		this.meta = meta;
+		nativeEngines.set(this, native);
 	}
 
 	// A chat completion, rendered with the model's chat template. Always streamed internally; deltas are accumulated
@@ -220,8 +224,9 @@ export class Engine {
 		return response.body ? this.parse(response) : null;
 	}
 
-	// Stops in-flight work and frees the model and its contexts; resolves once the memory is returned and every
-	// in-flight request has settled. Idempotent.
+	// Stops in-flight work and frees the engine's context; resolves once its memory is returned and every in-flight
+	// request has settled. The model's weights are freed with the last engine that uses them (see
+	// EngineOptions.weightsFrom). Idempotent.
 	close(): Promise<void> {
 		this.closing ??= this.native.close().then(async () => {
 			await Promise.allSettled([...this.inFlight]);
@@ -294,12 +299,15 @@ export async function loadEngine(
 	options: EngineOptions,
 	signal?: AbortSignal
 ): Promise<Engine> {
+	const owner = options.weightsFrom && nativeEngines.get(options.weightsFrom);
+	if (options.weightsFrom && !owner)
+		throw new TypeError('weightsFrom must be an Engine');
 	if (signal?.aborted) throw new AbortError(undefined);
 	const native = createNative();
 	const abort = () => native.cancelLoad();
 	signal?.addEventListener('abort', abort);
 	try {
-		const meta = JSON.parse(await native.load(engineArgs(options)));
+		const meta = JSON.parse(await native.load(engineArgs(options), owner));
 		// a load that finished as the signal fired isn't wanted any more
 		if (signal?.aborted) throw new AbortError(undefined);
 		return new Engine(native, {

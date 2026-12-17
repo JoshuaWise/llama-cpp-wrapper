@@ -1,3 +1,5 @@
+import type { Engine } from './engine';
+
 // How an engine is configured: llama-server's command-line arguments, plus optional typed shorthands for common ones.
 // Each shorthand maps to exactly one llama.cpp flag and is passed through unvalidated (llama.cpp validates it); `args`
 // come last, so they win over the shorthands.
@@ -5,6 +7,11 @@ export interface EngineOptions {
 	readonly args?: ReadonlyArray<string>;
 	// -m: the GGUF model file
 	readonly model?: string;
+	// A loaded engine whose model to use, instead of loading one: the new engine gets its own context and slots on the
+	// same weights, with no second copy of them. Settings of the model itself (-m, --mmproj, --lora, speculative
+	// decoding, placement, ...) are rejected, as the model is already loaded with that engine's. Either engine can be
+	// closed first; the weights are freed with the last engine that uses them.
+	readonly weightsFrom?: Engine;
 	// -c: context size in tokens, shared by all slots (0: the model's training context)
 	readonly contextSize?: number;
 	// -ctk / -ctv: KV cache data types, e.g. "q8_0"

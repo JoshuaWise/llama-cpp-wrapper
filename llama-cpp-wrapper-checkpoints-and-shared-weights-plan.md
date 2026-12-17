@@ -378,6 +378,13 @@ Exit: a written note of the results in the main plan, and any change to this des
 - `weightsFrom`, sibling argument validation, and lifetimes.
 - Tests 1–9 of Feature 2.
 
+Status: done (patch 0015).
+
+- An engine loaded with `--lora` or `--control-vector` can't be shared: both apply to a context, so a sibling would silently run without them.
+- On lavapipe, device memory is the process's own host memory, and its free memory counts what the allocator keeps after a free as used; the tests measure device memory in use plus RSS around each close.
+- On lavapipe with Qwen3.5 2B (Q8_0 KV), the owner loads in 2.0 s and takes 2027 MiB; a two-slot 4096-token sibling takes 560–570 ms, mostly llama.cpp's warm-up decode, and 84 MiB; a second full load of the cached file takes 1.2 s.
+- Test 7 runs in the stress suite: after a warm-up, RSS grows by −0.4 and 0.5 MiB over two windows of 100 cycles, and the owner's turns between cycles reuse their whole cache.
+
 ### Phase D: verification and docs
 
 - Acceptance and stress additions (Feature 1 test 13, Feature 2 test 10), plus sanitizer runs on Linux and macOS.
