@@ -4,7 +4,7 @@ This file guides Claude Code when working with the "llama-cpp-wrapper" repositor
 
 ## Project Overview
 
-This project's plan is in `llama-cpp-wrapper-plan.md`.
+This project's plan is in `plans/llama-cpp-wrapper-plan.md`.
 
 ## Dev Commands
 
