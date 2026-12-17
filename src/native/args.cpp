@@ -31,6 +31,10 @@ std::optional<args_error> parse_engine_args(const std::vector<std::string> & arg
         argv.push_back(arg.data());
     }
 
+    // special tokens written in message text stay text, so that a message can't open a turn of its own; args can turn
+    // this off with --chat-input-special
+    params.chat_input_special = false;
+
     std::lock_guard<std::mutex> lock(parse_mutex);
     std::string error;
     if (!common_params_parse_no_exit((int)argv.size(), argv.data(), params, LLAMA_EXAMPLE_SERVER, error)) {
@@ -46,6 +50,10 @@ std::optional<args_error> parse_engine_args(const std::vector<std::string> & arg
         // an engine is unloaded by closing it; llama.cpp's idle sleep can't be closed reliably mid-wake, and aborts
         // the process if reloading the model fails
         return args_error{"--sleep-idle-seconds isn't supported; close the engine to free its memory", false};
+    }
+    if (!params.use_jinja && !params.chat_input_special) {
+        // the legacy template engine doesn't mark which text comes from messages
+        return args_error{"--no-jinja reads special tokens in message text as such; pass --chat-input-special with it", false};
     }
     if (params.ctx_shift) {
         // a full context stops generation instead (finish reason "length"), so output never silently loses its start

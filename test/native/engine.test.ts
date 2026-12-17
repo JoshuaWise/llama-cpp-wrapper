@@ -311,6 +311,16 @@ describe('engine load', () => {
 		});
 	});
 
+	it('rejects the legacy template engine, unless special tokens in messages may be read as such', async () => {
+		expect(await loadError([...storiesArgs, '--no-jinja'])).toMatchObject({
+			type: 'invalid_request_error',
+			message: expect.stringContaining('--chat-input-special'),
+		});
+		const engine = new (native().Engine)();
+		await engine.load([...storiesArgs, '--no-jinja', '--chat-input-special']);
+		await engine.close();
+	});
+
 	it('rejects idle sleep, which an engine can hang closing from', async () => {
 		expect(
 			await loadError([...storiesArgs, '--sleep-idle-seconds', '1'])

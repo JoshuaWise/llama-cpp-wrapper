@@ -80,12 +80,14 @@ export interface GenerationParams {
 	readonly [key: string]: unknown;
 }
 
-// A named context checkpoint at the end of message `after_message`, as that message renders when the request's next
-// message (an assistant message after the last) has different content. On models that can only roll back
-// to a checkpoint (hybrid and sliding-window), a named checkpoint is never thinned or evicted: it stays until a request
-// gives its name to another position, or a prompt diverges before it. Several names can share one checkpoint. A name
-// belongs to the slot, which holds at most `namedCheckpoints` names (8 by default), so names are meant to be reused;
-// a position that's already cached without a checkpoint can't get one, and its names are dropped.
+// A named context checkpoint at the end of message `after_message`, as that message renders whatever message follows
+// it (a user or assistant message, or one of the role of the request's next message; a user message after a system
+// message). On models that can only roll back to a checkpoint (hybrid and sliding-window), a named checkpoint is never
+// thinned or evicted: it stays until its name moves to a checkpoint at another position (one that exists, or once a
+// request creates it), or a prompt diverges before it. Several names can share one checkpoint. A name belongs to the
+// slot, which holds at most `namedCheckpoints` names (8 by default), so names are meant to be reused. A position that's
+// already cached without a checkpoint can't get one: its names stay where they were, as they do when a request stops
+// before reaching their new position.
 export interface ChatCheckpoint {
 	readonly after_message: number;
 	readonly name: string;

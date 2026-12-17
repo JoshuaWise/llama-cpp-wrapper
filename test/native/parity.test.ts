@@ -37,7 +37,15 @@ async function startServer(
 	const port = await freePort();
 	const child = spawn(
 		serverPath,
-		[...args, '--host', '127.0.0.1', '--port', String(port)],
+		// the wrapper's default, which args can override
+		[
+			'--no-chat-input-special',
+			...args,
+			'--host',
+			'127.0.0.1',
+			'--port',
+			String(port),
+		],
 		{
 			stdio: ['ignore', 'ignore', 'pipe'],
 		}

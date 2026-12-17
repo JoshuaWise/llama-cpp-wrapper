@@ -94,16 +94,18 @@ Chat completion requests gain an optional `checkpoints` field:
 
 #### Where a named checkpoint goes
 
-For index `k`, the position is the longest common token prefix of two renders. Both use the same tools, template kwargs, reasoning settings, and media as the request.
+For index `k`, the position is the shortest of the longest common token prefixes of the request's prompt and each of the probe renders. All use the same tools, template kwargs, reasoning settings, and media as the request.
 
 - (a) The request's full prompt.
-- (b) `messages[0..k]` followed by a probe user message, with the generation prompt added.
+- (b) For each role that can follow (user; assistant, except after a system message; and the role of the request's next message if it's another one, with its `tool_call_id`/`name` kept): `messages[0..k]` followed by a probe message of that role, rendered as a request of those messages (generation prompt and `--prefill-assistant` included).
+
+Taking the shortest makes the checkpoint hold whatever message comes next, not just the request's own next one: at the end of the conversation the assistant probe alone would reach into the generation prompt (Qwen3.5's `<|im_start|>assistant\n<think>`), which the next turn (earlier reasoning dropped) and a compaction (a user instruction) don't share; and the role that follows a message can change later, e.g. after the system message once the history is compacted. The user probe usually stops right after the turn-start token, which every following message shares, so this costs at most that token.
 
 This is "the end of message `k`, rendered mid-history". The definition suits templates that render the last message, or the messages after the last user message, differently from earlier ones. For example, some templates keep the reasoning of the assistant turns after the last user message and strip it from earlier ones. The common prefix then stops where the two renders first differ. That's exactly where the cache will diverge once the conversation moves on, so the checkpoint never lands past a point the next prompt can't share. The position is capped at `n_prompt_tokens - 1`.
 
-Some templates reject the probe message, for example because they require strict role alternation. For those, render (b) uses `messages[0..k]` without a generation prompt. That's still a prefix of (a), so it's conservative and correct. If the position falls inside a media chunk, it moves down to the chunk's start.
+Some templates reject a probe message, for example because they require strict role alternation, or (Gemma 3) because the system message must be followed by a user message. A role the template rejects there can't follow, so its render is left out. A system message is taken to be followed by a user message: Gemma 3's template merges the system message into the next message and renders an assistant message after it rather than rejecting it, which would put the checkpoint two tokens in. When every role is rejected, render (b) uses `messages[0..k]` without a generation prompt. That's still a prefix of (a), so it's conservative and correct. If the position falls inside a media chunk, it moves down to the chunk's start.
 
-The renders and tokenizations run on the request's handler thread, before the task is queued, so the loop thread isn't blocked. Each requested index costs one template render and one tokenization of up to the full prompt. Phase A measures this on a 128k prompt. If it's significant, positions can be found on the rendered text first, and only that prefix tokenized.
+The renders and tokenizations run on the request's handler thread, before the task is queued, so the loop thread isn't blocked. Each requested index costs two or three template renders. A text-only render is tokenized only from where its tokens can first differ from the prompt's: that's a control token before the texts differ (special tokens split the text before it's tokenized), or, when the prompt's template text and message text are tokenized apart, the start of the first part the render doesn't share whole. Renders with media are tokenized whole.
 
 #### Creating the checkpoint
 
@@ -112,8 +114,14 @@ The resolved positions travel in the task's params, as a list of `{ n_tokens, na
 - The batch loop breaks at each named position, the same way it breaks at `is_user_start` positions today. A checkpoint is created there, regardless of `--checkpoint-min-step`.
 - If a named position is already inside the reused prefix, there are two cases:
     - A checkpoint already exists at exactly that position: the names attach to it. This is the steady state, e.g. `system` named again on every turn.
-    - Otherwise: the name is skipped, because the state at that position is gone. The slot's checkpoint list (below) shows the skip. Re-evaluating from an earlier checkpoint just to create one is out of scope.
+    - Otherwise: the name is skipped, because the state at that position is gone. It stays on the checkpoint that held it, if that's still valid. The slot's checkpoint list (below) shows the skip. Re-evaluating from an earlier checkpoint just to create one is out of scope.
 - Assigning a name moves it. The name is removed from whichever checkpoint held it before. A checkpoint whose last name is removed becomes anonymous again, and then follows the normal thinning and eviction rules.
+- A name moves only when its new checkpoint is actually created, not when the request is queued or starts. A request never removes a name ahead of time.
+- **Cancellation.** A cancelled request (or one stopped by an error or `close()`) keeps every effect that already happened, and none that didn't:
+    - Checkpoints it already created keep their names. They hold real states of the prefix the slot has evaluated, and the slot's cached tokens still match them.
+    - Names whose new positions it didn't reach stay on their old checkpoints, if those are still valid.
+    - Named checkpoints past the point where the prompt diverged were already erased when the request began reusing the cache, so they stay gone. That's the same rule as for anonymous checkpoints: the slot's cache now follows the new prompt.
+    - A retry of the same request finds every name either at its old position or at its new one, never missing because of the cancellation alone.
 
 #### Retention
 
@@ -167,7 +175,11 @@ The CI models are LFM2-350M (hybrid) and a tiny SWA model (e.g. Gemma 3 270M; ad
     - an index is out of range;
     - a name is duplicated in the request.
 8. **Models that don't need checkpoints.** On a full-attention model the field is accepted and has no effect.
-9. **Cancellation.** A request cancelled before reaching a named position creates no checkpoint there. One cancelled after it keeps it.
+9. **Cancellation.** In each case below, a retry of the same request ends with every name in place.
+    - A request that moves `cut` from position p to a later position q, cancelled before q, leaves `cut` at p.
+    - The same request cancelled after q has moved `cut` to q. The checkpoint at p is anonymous again.
+    - A cancelled request that diverged before a named checkpoint has erased it, just as an uncancelled one would.
+    - Each of these is repeated for a stop by `close()`, and for cancels during prompt processing and during generation.
 10. **Slots are independent.** With `-np 2`, names in slot 0 and slot 1 are independent.
 11. **Prompt cache.** With `--cache-ram`, a slot's prompt evicted to the cache and restored still has its named checkpoints.
 12. **Parity.** `llama-server`, built with the same patch, gives the same `cache_n` sequence for the eviction test (extend `parity.test.ts`).
@@ -339,18 +351,25 @@ Exit: a written note of the results in the main plan, and any change to this des
 - Tests 1–12 of Feature 1.
 - Open the upstream pull request.
 
-> **Status: implemented (awaiting review).** `patches/0014-server-named-context-checkpoints.patch`; tests in `test/native/checkpoints.test.ts` (1–11, plus images on LFM2-VL-450M, a hybrid model with a projector, now among the test models) and `test/native/parity.test.ts` (12). The upstream pull request isn't opened: that needs the maintainer's GitHub account, and the patch is ready to be proposed as is.
+> **Status: done** (three review rounds). `patches/0014-server-named-context-checkpoints.patch`; tests in `test/native/checkpoints.test.ts` (1–11, plus images on LFM2-VL-450M, a hybrid model with a projector, now among the test models) and `test/native/parity.test.ts` (12). The upstream pull request isn't opened: that needs the maintainer's GitHub account, and the patch is ready to be proposed as is.
 >
 > Changes to the design above:
 >
-> - **The position definition** uses a probe message of the role of the request's next message (see Phase A).
+> - **The position definition** takes the shortest common prefix over probes of the user and assistant roles and the role of the request's next message, leaving out the roles the template rejects (see "Where a named checkpoint goes"). Phase A's single probe of the next message's role put a checkpoint at the end of the conversation inside the generation prompt on Qwen3.5, where neither the next turn nor a compaction reuses it; tests now check reuse by those later prompts, not only the definition.
 > - **Names live in the slot's prompt** (`server_prompt::names`, a map from name to checkpoint), not on `common_prompt_checkpoint`: checkpoints are immutable and shared with the prompt cache, so a name can't be written on one. Every path that erases a checkpoint erases its names (`server_prompt::erase_checkpoint()`), and the prompt cache copies the map with the checkpoints.
 > - **Ordering** is kept by inserting each checkpoint at its position rather than asserting it: a checkpoint that survives invalidation can lie past a named position the request creates.
 > - **The limit** counts the names the slot keeps after the request (those within its common prefix with the slot's prompt) plus the request's own; a request naming more than the limit is rejected before its probes are rendered.
-> - **A name that can't be placed is dropped**: when its new position is already cached without a checkpoint, or there's nothing to save yet, it doesn't stay at its old position.
-> - **The prompt cache** keeps its rule against replacing a slot's prompt with a much longer cached one that shares little of it (`f_keep < 0.25`), except when a named checkpoint lies within the shared part: that's the compaction case. Such an entry is copied into the slot rather than moved, so a new conversation that shares only the system prompt doesn't take a long conversation out of the cache. Known gap: the cache doesn't save a prompt that another entry already contains, so names given since then aren't saved either (as with automatic checkpoints today).
+> - **A name moves only once its new checkpoint exists** (see "Cancellation" above): a name whose new position is already cached without a checkpoint, or has nothing to save yet, or isn't reached before the request stops, stays on its old checkpoint, if that's still valid. A checkpoint that already exists at the new position (it survived invalidation) takes the name when the request starts. Under `close()`, the whole context goes, so its tests retry on a new engine.
+> - **`--ctx-checkpoints`** counts the unnamed checkpoints, including one a name has just left (checked after every name move, not only when a checkpoint is created).
+> - **Special tokens in message text.** The wrapper defaults to `--no-chat-input-special`: special-token text in a message stays text, so a message (a web page, a mail) can't open a turn of its own. llama.cpp implements that by tokenizing template text and message text apart, which changes the tokenization of every prompt at the junctions (on SentencePiece vocabularies with a space prefix, a space at each). So the patch tokenizes a prompt apart only when a message holds the text of a control token; other prompts tokenize exactly as with special tokens parsed. `--no-jinja` is rejected unless `--chat-input-special` is given (the legacy template engine doesn't mark message text), as llama-server does.
+> - **Known limitation:** templates that move the system prompt into the last user message (Mistral v0.1–v0.3) put a name on message 0 a few tokens in, which is correct by the definition but of little use.
+> - **Models that need no checkpoints** (full attention) only validate the field: no probes are rendered.
+> - **The prompt cache** keeps its rule against replacing a slot's prompt with a much longer cached one that shares little of it (`f_keep < 0.25`), except when a named checkpoint lies within the shared part: that's the compaction case. Such an entry is copied into the slot rather than moved, so a new conversation that shares only the system prompt doesn't take a long conversation out of the cache. Restoring that entry costs a copy of its whole state to reuse a short prefix; that's still much cheaper than evaluating the prefix again (a copy of a 128k-token hybrid state against a forward pass over the system prompt), so there's no size cap. Known gaps:
+>     - The cache doesn't save a prompt that another entry already contains, so names given since then aren't saved either (as with automatic checkpoints today).
+>     - A checkpoint shared by two entries is counted in both entries' size, as before.
+>     - The per-slot limit is checked against the common prefix, which can differ slightly from the reused prefix (fewer tokens with SWA fallbacks, more with `--cache-reuse`); a request near the limit can be rejected, or the slot can hold a name or two more, in those cases.
 > - **`/slots`** lists `{ n_tokens, names }` per checkpoint (no size: nothing reads it).
-> - **Resolution cost.** Text-only prompts compare the probe's text with the prompt's (Phase A). Prompts with media tokenize each probe in full, with the media files decoded once for all of them.
+> - **Resolution cost.** Text-only prompts compare each probe's text with the prompt's, and tokenize it only from where its tokens can first differ: a control token before they differ, or, for a prompt tokenized in parts (above), the start of the first part it doesn't share whole. Measured on the same 110k-token prompt (Qwen3.5 2B, two or three probes per message): 33–39 ms more for a name on the last message and 82–87 ms more for four names at three messages, against 69–74 ms for the request alone; 32–34 and 77–86 ms with `--chat-input-special`. Prompts with media tokenize each probe in full, with the media files decoded once for all of them.
 
 ### Phase C: shared weights
 

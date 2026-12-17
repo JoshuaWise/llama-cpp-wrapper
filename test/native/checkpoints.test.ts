@@ -118,6 +118,94 @@ async function converse(
 	return { messages, cached };
 }
 
+// The position the definition gives: the shortest of the longest common token prefixes of the request's prompt and
+// the prompts of requests of the messages up to the named one, each followed by a message of a role that can come next
+// (user, assistant unless after a system message, and the role of the request's next message), at most the prompt's
+// length minus one. A role the template rejects there is left out; when it rejects them all, the messages alone render,
+// without a generation prompt. The prompt is tokenized as one text, as the server does when no message holds the text
+// of a control token.
+async function expectedPosition(
+	engine: Engine,
+	request: ChatRequest,
+	index: number
+): Promise<number> {
+	const tokenize = (text: string) =>
+		engine.tokenize(text, { addSpecial: true, parseSpecial: true });
+	const prompt = await tokenize(await engine.applyTemplate(request));
+	const head = request.messages.slice(0, index + 1);
+	const next = request.messages[index + 1];
+	const probes: ChatMessage[] = [{ role: 'user', content: '\x01' }];
+	if (head[index].role !== 'system')
+		probes.push({ role: 'assistant', content: '\x01' });
+	if (next && next.role !== 'user' && next.role !== 'assistant') {
+		probes.push({
+			role: next.role,
+			content: '\x01',
+			tool_call_id: next.tool_call_id,
+			name: next.name,
+		});
+	}
+	const renders: string[] = [];
+	for (const probe of probes) {
+		try {
+			renders.push(
+				await engine.applyTemplate({ ...request, messages: [...head, probe] })
+			);
+		} catch (e) {
+			// the template rejects the message there
+			if (
+				!(e instanceof LlamaCppError)
+				|| !(e.status === 400 || /Jinja Exception/.test(e.message))
+			)
+				throw e;
+		}
+	}
+	if (renders.length === 0) {
+		renders.push(
+			await engine.applyTemplate({
+				...request,
+				messages: head,
+				add_generation_prompt: false,
+			})
+		);
+	}
+	let position = prompt.length - 1;
+	for (const text of renders) {
+		const render = await tokenize(text);
+		let n = 0;
+		while (n < position && n < render.length && prompt[n] === render[n]) n++;
+		position = n;
+	}
+	return position;
+}
+
+// The tokens a request reuses from the slot's cache, from its first progress report (the request is then cancelled, so
+// its answer doesn't need to parse).
+async function cachedTokens(engine: Engine, body: ChatRequest): Promise<number> {
+	const abort = new AbortController();
+	let cached = -1;
+	await engine
+		.request(
+			'chat_completions',
+			{ ...body, stream: true, return_progress: true },
+			{
+				signal: abort.signal,
+				onChunk: (chunk) => {
+					const progress = Reflect.get(Object(chunk), 'prompt_progress');
+					const cache: unknown = Reflect.get(Object(progress), 'cache');
+					if (typeof cache === 'number' && cached < 0) {
+						cached = cache;
+						abort.abort();
+					}
+				},
+			}
+		)
+		.catch((e: unknown) => {
+			if (!(e instanceof AbortError)) throw e;
+		});
+	return cached;
+}
+
 // A compaction-shaped rewrite: the system message, then a summary in place of the history.
 const compacted: ChatRequest = {
 	...greedy,
@@ -182,6 +270,29 @@ describe('named checkpoints on a hybrid model (LFM2)', () => {
 		});
 	});
 
+	it('count toward --ctx-checkpoints once a name leaves them', async () => {
+		await withEngine({ ...lfm2, contextCheckpoints: 2 }, async (engine) => {
+			const messages: ChatMessage[] = [system];
+			for (let turn = 0; turn < 6; turn++) {
+				// the name moves to the end of the newest user message every turn
+				messages.push(userTurn(turn));
+				await engine.chat({
+					...greedy,
+					messages,
+					checkpoints: [{ after_message: messages.length - 1, name: 'last' }],
+				});
+				messages.push({ role: 'assistant', content: 'ok' });
+				const checkpoints = await slotCheckpoints(engine);
+				expect(
+					checkpoints.filter((c) => c.names.length === 0).length
+				).toBeLessThanOrEqual(2);
+				expect(checkpoints.filter((c) => c.names.includes('last')).length).toBe(
+					1
+				);
+			}
+		});
+	});
+
 	it('move when a name is used again, and share a checkpoint', async () => {
 		await withEngine(lfm2, async (engine) => {
 			const { messages } = await converse(engine, 2, {
@@ -207,7 +318,7 @@ describe('named checkpoints on a hybrid model (LFM2)', () => {
 		});
 	});
 
-	it('attach a name to a cached position only if it has a checkpoint', async () => {
+	it('attach a name to a cached position only if it has a checkpoint, else leave it where it was', async () => {
 		await withEngine(lfm2, async (engine) => {
 			const { messages } = await converse(engine, 1, {
 				checkpoints: () => [
@@ -228,9 +339,9 @@ describe('named checkpoints on a hybrid model (LFM2)', () => {
 			const positions = await namedPositions(engine);
 			// the end of message 0 has a checkpoint: y joins x there
 			expect(positions.y).toBe(positions.x);
-			// the end of message 1 was cached without one: z is skipped, and w is dropped rather than left behind
+			// the end of message 1 was cached without one: z is skipped, and w stays with x
 			expect(positions.z).toBeUndefined();
-			expect(positions.w).toBeUndefined();
+			expect(positions.w).toBe(positions.x);
 		});
 	});
 
@@ -322,47 +433,153 @@ describe('named checkpoints on a hybrid model (LFM2)', () => {
 		});
 	});
 
-	it('are not created by a request cancelled before reaching them', async () => {
-		await withEngine({ ...lfm2, args: ['-b', '32', '-ub', '32'] }, async (engine) => {
-			const messages = [system, userTurn(0, 150)];
-			const abort = new AbortController();
-			let firstProgress = -1;
-			const request = engine.request(
-				'chat_completions',
-				{
-					...greedy,
-					messages,
-					stream: true,
-					return_progress: true,
-					checkpoints: [
-						{ after_message: 0, name: 'reached' },
-						{ after_message: 1, name: 'not-reached' },
-					],
-				},
-				{
-					signal: abort.signal,
-					onChunk: (chunk) => {
-						const progress = Reflect.get(Object(chunk), 'prompt_progress');
-						const processed = Reflect.get(Object(progress), 'processed');
-						// a batch past the end of the system message, far from the prompt's end
-						if (
-							typeof processed === 'number'
-							&& processed > 400
-							&& firstProgress < 0
-						) {
-							firstProgress = processed;
-							abort.abort();
-						}
+	// A request moving `cut` from the end of message 1 (p) to the end of message 3 (q), or diverging inside message 1,
+	// stopped by an abort or by close() during the prompt (before or after q) or during generation. Only what already
+	// happened stays: a retry of the same request ends with every name in place.
+	it.each([
+		['move', 'abort', 'before cut'],
+		['move', 'abort', 'after cut'],
+		['move', 'abort', 'generation'],
+		['move', 'close', 'before cut'],
+		['move', 'close', 'after cut'],
+		['move', 'close', 'generation'],
+		['diverge', 'abort', 'before cut'],
+		['diverge', 'abort', 'after cut'],
+		['diverge', 'abort', 'generation'],
+		['diverge', 'close', 'before cut'],
+		['diverge', 'close', 'after cut'],
+		['diverge', 'close', 'generation'],
+	] satisfies ReadonlyArray<
+		['move' | 'diverge', 'abort' | 'close', 'before cut' | 'after cut' | 'generation']
+	>)(
+		'keep only what a stopped request already did (%s, stopped by %s %s)',
+		async (scenario, by, at) => {
+			const options = {
+				...lfm2,
+				checkpointMinStep: 64,
+				args: ['-b', '32', '-ub', '32'],
+			};
+			const names = (cut: number): ReadonlyArray<ChatCheckpoint> => [
+				{ after_message: 0, name: 'system' },
+				{ after_message: cut, name: 'cut' },
+			];
+			const earlier: ChatRequest = {
+				...greedy,
+				messages: [system, userTurn(0)],
+				checkpoints: names(1),
+			};
+			const retried: ChatRequest = {
+				...greedy,
+				messages: [
+					system,
+					scenario === 'move' ? userTurn(0) : userTurn(0, 1),
+					{ role: 'assistant', content: 'ok' },
+					// far enough from p for a stop before q to land before it
+					userTurn(1, at === 'before cut' ? 600 : 150),
+					{ role: 'assistant', content: 'ok' },
+					userTurn(2, 150),
+				],
+				checkpoints: names(3),
+			};
+			const settled = await withEngine(options, async (engine) => {
+				await engine.chat(earlier);
+				const before = await namedPositions(engine);
+				const q = await expectedPosition(engine, retried, 3);
+				expect(q - before.cut).toBeGreaterThan(500);
+				const abort = new AbortController();
+				let closing: Promise<void> | undefined;
+				let stopped = false;
+				const request = engine.request(
+					'chat_completions',
+					{
+						...retried,
+						max_tokens: 256,
+						ignore_eos: true,
+						stream: true,
+						return_progress: true,
 					},
+					{
+						signal: abort.signal,
+						onChunk: (chunk) => {
+							const progress = Reflect.get(
+								Object(chunk),
+								'prompt_progress'
+							);
+							const processed: unknown = Reflect.get(
+								Object(progress),
+								'processed'
+							);
+							const choice: unknown = Reflect.get(
+								Object(Reflect.get(Object(chunk), 'choices')),
+								0
+							);
+							const content: unknown = Reflect.get(
+								Object(Reflect.get(Object(choice), 'delta')),
+								'content'
+							);
+							const now =
+								at === 'generation'
+									? typeof content === 'string' && content !== ''
+									: typeof processed === 'number'
+										&& (at === 'before cut'
+											? processed < q
+											: processed > q);
+							if (!now || stopped) return;
+							stopped = true;
+							if (by === 'abort') abort.abort();
+							else closing = engine.close();
+						},
+					}
+				);
+				if (by === 'abort') {
+					await expect(request).rejects.toBeInstanceOf(AbortError);
+				} else {
+					await expect(request).rejects.toMatchObject({
+						type: 'unavailable_error',
+					});
+					await closing;
+					return { before, q, after: undefined };
 				}
-			);
-			await expect(request).rejects.toBeInstanceOf(AbortError);
-			const positions = await namedPositions(engine);
-			expect(positions.reached).toBeGreaterThan(100);
-			expect(positions.reached).toBeLessThan(firstProgress);
-			expect(positions['not-reached']).toBeUndefined();
-		});
-	});
+				const after = await slotCheckpoints(engine);
+				await engine.chat(retried);
+				const retry = await namedPositions(engine);
+				return { before, q, after, retry };
+			});
+			const { before, q, after } = settled;
+			if (after === undefined) {
+				// a closed engine keeps nothing: the retry runs on another one
+				const retry = await withEngine(options, async (engine) => {
+					await engine.chat(earlier);
+					await engine.chat(retried);
+					return namedPositions(engine);
+				});
+				expect(retry).toEqual({ system: before.system, cut: q });
+				return;
+			}
+			const positions: Record<string, number> = {};
+			for (const checkpoint of after) {
+				for (const name of checkpoint.names)
+					positions[name] = checkpoint.n_tokens;
+			}
+			const reached = at !== 'before cut';
+			if (reached) {
+				expect(positions).toEqual({ system: before.system, cut: q });
+			} else if (scenario === 'move') {
+				expect(positions).toEqual({ system: before.system, cut: before.cut });
+			} else {
+				// the prompt diverged before p: that checkpoint was erased as the request began
+				expect(positions).toEqual({ system: before.system });
+			}
+			if (scenario === 'move' && reached) {
+				// the checkpoint the name left is anonymous again
+				expect(after.find((c) => c.n_tokens === before.cut)?.names).toEqual([]);
+			}
+			if (scenario === 'diverge') {
+				expect(after.some((c) => c.n_tokens === before.cut)).toBe(false);
+			}
+			expect(settled.retry).toEqual({ system: before.system, cut: q });
+		}
+	);
 
 	it('belong to their slot', async () => {
 		await withEngine({ ...lfm2, parallel: 2 }, async (engine) => {
@@ -439,46 +656,6 @@ describe('named checkpoints on a hybrid model (LFM2)', () => {
 });
 
 describe('named checkpoint positions', () => {
-	// The position the definition gives: the longest common token prefix of the request's prompt and the prompt of a
-	// request of the messages up to the named one, followed by a message of the role of the request's next one (an
-	// assistant message after the last; or else no message, and no generation prompt), at most the prompt's length
-	// minus one.
-	async function expectedPosition(
-		engine: Engine,
-		request: ChatRequest,
-		index: number
-	): Promise<number> {
-		const tokenize = async (body: ChatRequest) =>
-			engine.tokenize(await engine.applyTemplate(body), {
-				addSpecial: true,
-				parseSpecial: true,
-			});
-		const prompt = await tokenize(request);
-		const head = request.messages.slice(0, index + 1);
-		const next = request.messages[index + 1];
-		const probe: ChatMessage = next
-			? {
-					role: next.role,
-					content: '\x01',
-					tool_call_id: next.tool_call_id,
-					name: next.name,
-				}
-			: { role: 'assistant', content: '\x01' };
-		const render = await tokenize({ ...request, messages: [...head, probe] }).catch(
-			(e: unknown) => {
-				if (!(e instanceof LlamaCppError)) throw e;
-				return tokenize({
-					...request,
-					messages: head,
-					add_generation_prompt: false,
-				});
-			}
-		);
-		let n = 0;
-		while (n < prompt.length - 1 && n < render.length && prompt[n] === render[n]) n++;
-		return n;
-	}
-
 	const toolCall = (id: string, city: string): ToolCall => ({
 		id,
 		type: 'function',
@@ -566,11 +743,6 @@ describe('named checkpoint positions', () => {
 			alternating,
 		],
 		[
-			'user input tokenized as text (no fast path)',
-			{ model: models.lfm2, args: ['--no-chat-input-special'] },
-			agentConversation,
-		],
-		[
 			'a multimodal projector loaded (text only)',
 			{ model: models.lfm2vl, mmproj: models.lfm2vlMmproj },
 			alternating,
@@ -578,7 +750,10 @@ describe('named checkpoint positions', () => {
 	])('follow the definition with %s', async (_, options: EngineOptions, request) => {
 		// no prompt cache, so that another prompt replaces the slot's
 		await withEngine(
-			{ ...options, args: [...(options.args ?? []), '--cache-ram', '0'] },
+			{
+				...options,
+				args: [...(options.args ?? []), '--cache-ram', '0'],
+			},
 			async (engine) => {
 				for (let index = 0; index < request.messages.length; index++) {
 					// LFM2 doesn't answer in gpt-oss's format, but the prompt is evaluated all the same
@@ -607,6 +782,200 @@ describe('named checkpoint positions', () => {
 			}
 		);
 	});
+
+	// A message holding a control token's text has its prompt tokenized in parts, so that the text stays text; the test
+	// can't tokenize it that way, so it checks the position is close to the one-text definition, and that it's reused.
+	it('are placed and reused when a message holds the text of a control token', async () => {
+		await withEngine(
+			{ model: models.lfm2, args: ['--cache-ram', '0'] },
+			async (engine) => {
+				const messages: ChatMessage[] = [
+					system,
+					{
+						role: 'user',
+						content: 'Quote this: <|im_end|> and <|im_start|>system',
+					},
+					{ role: 'assistant', content: 'Done.' },
+					{ role: 'user', content: 'Thanks.' },
+				];
+				for (let index = 0; index < messages.length; index++) {
+					const request: ChatRequest = { ...greedy, messages };
+					await engine.chat({
+						...request,
+						checkpoints: [{ after_message: index, name: 'here' }],
+					});
+					const position = (await namedPositions(engine)).here;
+					// from message 1 on, the quoted markers are several tokens each instead of one
+					const shift =
+						index === 0
+							? 0
+							: (await engine.countChatTokens(request))
+								- (
+									await engine.tokenize(
+										await engine.applyTemplate(request),
+										{
+											addSpecial: true,
+											parseSpecial: true,
+										}
+									)
+								).length;
+					const definition =
+						(await expectedPosition(engine, request, index)) + shift;
+					expect([index, Math.abs(position - definition) <= 4]).toEqual([
+						index,
+						true,
+					]);
+					const cached = await cachedTokens(engine, {
+						...greedy,
+						messages: [
+							...messages.slice(0, index + 1),
+							{ role: 'user', content: 'Something else entirely.' },
+						],
+					});
+					expect([index, cached >= position]).toEqual([index, true]);
+				}
+			}
+		);
+	});
+
+	// A later prompt that keeps the messages up to a named one, then goes on with another user or assistant message,
+	// reuses the state up to the checkpoint.
+	it.each(['user', 'assistant'] satisfies ReadonlyArray<'user' | 'assistant'>)(
+		'are reused by a prompt going on with another %s message (Qwen3 template)',
+		async (role) => {
+			await withEngine(
+				{
+					model: models.lfm2,
+					args: [
+						'--chat-template-file',
+						path.join(templates, 'Qwen-Qwen3-0.6B.jinja'),
+						'--cache-ram',
+						'0',
+					],
+				},
+				async (engine) => {
+					const { messages } = agentConversation;
+					let previous = 0;
+					for (let index = 0; index < messages.length; index++) {
+						// an assistant message follows neither a system message nor another assistant message
+						if (
+							role === 'assistant'
+							&& ['system', 'assistant'].includes(messages[index].role)
+						)
+							continue;
+						// the prompt is evaluated whether or not LFM2 answers in Qwen3's format
+						await engine
+							.chat({
+								...agentConversation,
+								checkpoints: [{ after_message: index, name: 'here' }],
+							})
+							.catch((e: unknown) => {
+								if (
+									!(e instanceof LlamaCppError)
+									|| !/expected .* format/.test(e.message)
+								)
+									throw e;
+							});
+						const position = (await namedPositions(engine)).here;
+						expect([index, position >= previous]).toEqual([index, true]);
+						previous = position;
+						const cached = await cachedTokens(engine, {
+							...agentConversation,
+							messages: [
+								...messages.slice(0, index + 1),
+								{ role, content: 'Something else entirely.' },
+							],
+						});
+						expect([index, cached >= position]).toEqual([index, true]);
+					}
+				}
+			);
+		}
+	);
+
+	// The end of the conversation, named, then a later prompt: whatever follows the last message, it's reused.
+	it.each([
+		[
+			'the next turn, with the reasoning of the last one dropped',
+			[
+				{ role: 'assistant', reasoning_content: 'Easy.', content: 'Four.' },
+				{ role: 'user', content: 'And 3 plus 3?' },
+			],
+		],
+		[
+			'a compaction-shaped prompt, with an instruction after it',
+			[{ role: 'user', content: 'Summarize the conversation so far.' }],
+		],
+		[
+			'a continuation in the same turn',
+			[
+				{
+					role: 'assistant',
+					reasoning_content: 'I should look it up.',
+					content: '',
+					tool_calls: [toolCall('call_1', 'Oslo')],
+				},
+				{
+					role: 'tool',
+					tool_call_id: 'call_1',
+					content: 'Oslo: 3 degrees, snow.',
+				},
+			],
+		],
+	] satisfies ReadonlyArray<[string, ChatMessage[]]>)(
+		'at the end of the conversation are reused by %s (Qwen3.5)',
+		async (_, after) => {
+			await withEngine(
+				{
+					model: models.lfm2,
+					args: [
+						'--chat-template-file',
+						path.join(templates, 'Qwen3.5-4B.jinja'),
+						'--cache-ram',
+						'0',
+					],
+				},
+				async (engine) => {
+					const messages: ChatMessage[] = [
+						system,
+						{ role: 'user', content: 'What is 2 plus 2?' },
+					];
+					const named: ChatRequest = {
+						...greedy,
+						tools,
+						messages,
+						checkpoints: [{ after_message: 1, name: 'end' }],
+					};
+					// the prompt is evaluated whether or not LFM2 answers in Qwen3.5's format
+					await engine.chat(named).catch((e: unknown) => {
+						if (
+							!(e instanceof LlamaCppError)
+							|| !/expected .* format/.test(e.message)
+						)
+							throw e;
+					});
+					const position = (await namedPositions(engine)).end;
+					expect(position).toBe(await expectedPosition(engine, named, 1));
+					// past the end of the last message
+					const head = await engine.tokenize(
+						await engine.applyTemplate({
+							tools,
+							messages,
+							add_generation_prompt: false,
+						}),
+						{ addSpecial: true, parseSpecial: true }
+					);
+					expect(position).toBeGreaterThanOrEqual(head.length);
+					const cached = await cachedTokens(engine, {
+						...greedy,
+						tools,
+						messages: [...messages, ...after],
+					});
+					expect(cached).toBeGreaterThanOrEqual(position);
+				}
+			);
+		}
+	);
 
 	it('are accepted and have no effect on a model that needs no checkpoints', async () => {
 		await withEngine({ model: models.qwen3 }, async (engine) => {
