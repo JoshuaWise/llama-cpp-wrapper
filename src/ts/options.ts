@@ -10,9 +10,11 @@ export interface EngineOptions {
 	// A loaded engine whose model to use, instead of loading one: the new engine gets its own context and slots on the
 	// same weights, with no second copy of them. Settings of the model itself (-m, --mmproj, --lora, speculative
 	// decoding, placement, ...) are rejected, as the model is already loaded with that engine's. Either engine can be
-	// closed first; the weights are freed with the last engine that uses them.
+	// closed first; the weights are freed with the last engine that uses them. A utility engine may want
+	// `--cache-ram 0` (no prompt cache of its own) and `--no-warmup` (created faster).
 	readonly weightsFrom?: Engine;
-	// -c: context size in tokens, shared by all slots (0: the model's training context)
+	// -c: context size in tokens, shared by all slots (0: the model's training context; required, nonzero, with
+	// weightsFrom)
 	readonly contextSize?: number;
 	// -ctk / -ctv: KV cache data types, e.g. "q8_0"
 	readonly cacheTypeK?: string;

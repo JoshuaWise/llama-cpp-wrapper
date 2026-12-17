@@ -75,9 +75,11 @@ describe('engine lifecycle stress', () => {
 					.reduce((sum, device) => sum + device.free, 0)
 				/ 1024 ** 2;
 			for (let i = 0; i < 150; i++) await run();
-			const deviceBefore = freeDevice();
+			// a real GPU's free memory moves with other processes' use too, in at most one window
 			const growth: number[] = [];
+			const deviceGrowth: number[] = [];
 			for (let window = 0; window < 2; window++) {
+				const deviceBefore = freeDevice();
 				const before = await settledRss();
 				for (let i = 0; i < cycles; i++) {
 					await run();
@@ -88,12 +90,13 @@ describe('engine lifecycle stress', () => {
 					}
 				}
 				growth.push((await settledRss()) - before);
+				deviceGrowth.push(deviceBefore - freeDevice());
 			}
 			console.log(
 				`RSS growth over two windows of ${cycles} sibling cycles: ${growth.map((g) => g.toFixed(1)).join(', ')} MiB`
 			);
 			expect(Math.min(...growth)).toBeLessThan(Math.max(32, cycles * 0.25));
-			expect(Math.abs(deviceBefore - freeDevice())).toBeLessThan(16);
+			expect(Math.min(...deviceGrowth)).toBeLessThan(16);
 		} finally {
 			await owner.close();
 		}

@@ -110,8 +110,11 @@ describe('an engine on another engine’s weights', () => {
 			const pending = [...utilityQuestions];
 			for (const question of questions) {
 				messages.push({ role: 'user', content: question });
+				// long enough for the utility's requests to run while it generates
 				const turn = main.chat({
 					...greedy,
+					max_tokens: 48,
+					ignore_eos: true,
 					id_slot: 0,
 					messages,
 					checkpoints: [{ after_message: 0, name: 'system' }],
@@ -170,8 +173,10 @@ describe('an engine on another engine’s weights', () => {
 	it('outlives its owner, and the other way around', async () => {
 		const long = ask('Tell me a very long story about a dragon.', {
 			max_tokens: 300,
+			ignore_eos: true,
 		});
-		const short = ask('Say hi.');
+		// compared across engines and slots: without the cache, every answer is computed alike
+		const short = ask('Say hi.', { cache_prompt: false });
 
 		// the sibling closes while the owner generates
 		let main = await loadEngine(owner);
@@ -256,6 +261,13 @@ describe('an engine on another engine’s weights', () => {
 				['speculative decoding', ['--model-draft', models.lfm2]],
 				['--fit-ctx', ['--fit-ctx', '2048']],
 				['--split-mode', ['--split-mode', 'none']],
+				['--device', ['--device', `${gpuBackend}0`]],
+				['--main-gpu', ['--main-gpu', '1']],
+				['--tensor-split', ['--tensor-split', '1']],
+				['--fit-target', ['--fit-target', '512']],
+				['--check-tensors', ['--check-tensors']],
+				['--no-host', ['--no-host']],
+				['--repack', ['--no-repack']],
 			];
 			// unfitted, the model's training context could take far more memory than is left
 			for (const contextSize of [undefined, 0]) {
@@ -268,6 +280,13 @@ describe('an engine on another engine’s weights', () => {
 				]);
 				expect(String(error)).toMatch(/needs a context size \(-c\)/);
 			}
+			// args win over the shorthand, -c 0's other effect included
+			const overridden = await loadEngine(
+				sibling(main, { contextSize: 0, args: ['-c', '1024'] })
+			);
+			// per slot, of two
+			expect(overridden.meta.contextSize).toBe(512);
+			await overridden.close();
 			for (const [flag, args] of rejected) {
 				const error = await loadEngine(sibling(main, { args })).catch(
 					(e: unknown) => e

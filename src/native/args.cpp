@@ -48,8 +48,9 @@ static std::optional<std::string> model_setting(const common_params & params) {
         {params.main_gpu != defaults.main_gpu, "--main-gpu"},
         {std::any_of(std::begin(params.tensor_split), std::end(params.tensor_split), [](float f) { return f != 0.0f; }), "--tensor-split"},
         {!params.fit_params_target.empty() && params.fit_params_target != defaults.fit_params_target, "--fit-target"},
-        // -c 0 sets it too, which the context size check reports
-        {params.n_ctx != 0 && params.fit_params_min_ctx != defaults.fit_params_min_ctx, "--fit-ctx"},
+        // -c 0 sets it to UINT32_MAX
+        {params.fit_params_min_ctx != defaults.fit_params_min_ctx && (uint32_t)params.fit_params_min_ctx != UINT32_MAX,
+         "--fit-ctx"},
         {!params.lora_adapters.empty(), "--lora"},
         {!params.control_vectors.empty(), "--control-vector"},
         {!params.mmproj.path.empty() || is_remote(params.mmproj), "--mmproj"},
@@ -85,8 +86,9 @@ std::optional<args_error> parse_engine_args(const std::vector<std::string> & arg
     }
     if (shared_model != nullptr) {
         if (auto flag = model_setting(params)) {
-            return args_error{*flag + " can't be set on an engine that shares another engine's weights: the model is "
-                                      "already loaded with that engine's settings",
+            return args_error{*flag + " can't be set on an engine that shares another engine's weights (in its args, "
+                                      "LLAMA_ARG_* variables or a llama.cpp config file): the model is already loaded "
+                                      "with that engine's settings",
                               false};
         }
         params.model.path = *shared_model;
