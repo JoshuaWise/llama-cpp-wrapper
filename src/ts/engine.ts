@@ -293,7 +293,8 @@ export class Engine {
 	}
 }
 
-// Loads an engine from its options. The signal aborts the load (inside llama.cpp, between tensors).
+// Loads an engine from its options. The signal aborts the load (inside llama.cpp, between tensors; on shared weights,
+// once the context is created).
 export async function loadEngine(
 	createNative: () => NativeEngine,
 	options: EngineOptions,

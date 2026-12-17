@@ -111,29 +111,34 @@ describe('an engine on another engine’s weights', () => {
 			const turns: { text: string; cached: number | undefined }[] = [];
 			const utilityAnswers: string[] = [];
 			const pending = [...utilityQuestions];
+			let overlapped = 0;
 			for (const question of questions) {
 				messages.push({ role: 'user', content: question });
 				// long enough for the utility's requests to run while it generates
 				const turn = main.chat({
 					...greedy,
-					max_tokens: 48,
+					max_tokens: 128,
 					ignore_eos: true,
 					id_slot: 0,
 					messages,
 					checkpoints: [{ after_message: 0, name: 'system' }],
 				});
+				let generating = true;
+				void turn.finally(() => (generating = false));
 				// one at a time: concurrent requests on the utility's two slots batch differently from run to run, which
 				// changes their logits slightly
 				const batch = pending.splice(0, 7);
 				if (utility)
-					for (const q of batch)
+					for (const q of batch) {
 						utilityAnswers.push(text(await utility.chat(ask(q))));
+						if (generating) overlapped++;
+					}
 				const result = await turn;
 				turns.push({ text: text(result), cached: result.timings?.cache_n });
 				messages.push({ role: 'assistant', content: text(result) || 'ok' });
 			}
 			const slots = await main.request('slots', undefined);
-			return { turns, utilityAnswers, slots: JSON.stringify(slots) };
+			return { turns, utilityAnswers, overlapped, slots: JSON.stringify(slots) };
 		};
 
 		const alone = await (async () => {
@@ -162,6 +167,7 @@ describe('an engine on another engine’s weights', () => {
 		const utility = await loadEngine(sibling(main));
 		try {
 			const together = await conversation(main, utility);
+			expect(together.overlapped).toBeGreaterThan(0);
 			expect(together.turns).toEqual(alone.turns);
 			expect(together.utilityAnswers).toEqual(utilityAlone);
 			const withoutTimes = (slots: string) =>
@@ -169,6 +175,37 @@ describe('an engine on another engine’s weights', () => {
 			expect(withoutTimes(together.slots)).toEqual(withoutTimes(alone.slots));
 		} finally {
 			await utility.close();
+			await main.close();
+		}
+	});
+
+	it('is created and used while its owner generates', async () => {
+		const short = ask('Say hi.', { cache_prompt: false });
+		const main = await loadEngine(owner);
+		try {
+			const idle = await loadEngine(sibling(main));
+			const expected = text(await idle.chat(short));
+			await idle.close();
+			let generating = true;
+			let started: () => void = () => {};
+			const firstToken = new Promise<void>((resolve) => (started = resolve));
+			const generation = main.chat(
+				ask('Tell me a very long story about a dragon.', {
+					max_tokens: 300,
+					ignore_eos: true,
+				}),
+				{ onChunk: () => started() }
+			);
+			void generation.finally(() => (generating = false));
+			await firstToken;
+			const utility = await loadEngine(sibling(main));
+			const answer = text(await utility.chat(short));
+			const created = generating;
+			await utility.close();
+			expect((await generation).usage?.completion_tokens).toBe(300);
+			expect(created).toBe(true);
+			expect(answer).toBe(expected);
+		} finally {
 			await main.close();
 		}
 	});
@@ -262,17 +299,17 @@ describe('an engine on another engine’s weights', () => {
 				['--mmproj', ['--mmproj', models.smolvlmMmproj]],
 				['speculative decoding', ['--spec-type', 'draft-mtp']],
 				['speculative decoding', ['--model-draft', models.lfm2]],
-				['--fit-ctx', ['--fit-ctx', '2048']],
 				['--split-mode', ['--split-mode', 'none']],
 				['--device', ['--device', `${gpuBackend}0`]],
 				['--main-gpu', ['--main-gpu', '1']],
 				['--tensor-split', ['--tensor-split', '1']],
-				['--fit-target', ['--fit-target', '512']],
 				['--check-tensors', ['--check-tensors']],
 				['--no-host', ['--no-host']],
 				['--repack', ['--no-repack']],
 				['--lazy-mode', ['--lazy-mode', 'on']],
 				['--cpu-moe', ['--cpu-moe']],
+				['RoPE scaling', ['--rope-scaling', 'yarn', '--rope-scale', '4']],
+				['RoPE scaling', ['--yarn-orig-ctx', '1024']],
 			];
 			// unfitted, the model's training context could take far more memory than is left
 			for (const contextSize of [undefined, 0]) {
@@ -283,7 +320,7 @@ describe('an engine on another engine’s weights', () => {
 					contextSize,
 					{ status: 400, type: 'invalid_request_error' },
 				]);
-				expect(String(error)).toMatch(/needs a context size \(-c\)/);
+				expect(String(error)).toMatch(/needs a context size \(a nonzero -c/);
 			}
 			// args win over the shorthand, -c 0's other effect included
 			const overridden = await loadEngine(
@@ -498,6 +535,23 @@ describe('process integration of shared weights', () => {
 		const result = JSON.parse(child.last);
 		expect(result.loaded).toBeNull();
 		expect(result.error).toMatch(/--override-kv/);
+	});
+
+	it("keeps the log level of an engine's args", () => {
+		// the environment and config files are parsed for the comparison too, which sets the log level
+		const child = inChild(`
+			const owner = await load(${JSON.stringify(ownerArgs)});
+			const sibling = await load(${JSON.stringify(siblingArgs)}, owner);
+			process.stderr.write('LOADED\\n');
+			await owner.request('chat_completions', ${JSON.stringify(body.replace('10000', '4'))}, () => {}).promise;
+			await sibling.close();
+			await owner.close();
+			console.log(JSON.stringify({ ok: true }));
+		`);
+		expect(JSON.parse(child.last)).toEqual({ ok: true });
+		const afterLoad = child.stderr.slice(child.stderr.indexOf('LOADED'));
+		expect(afterLoad).toMatch(/^LOADED/);
+		expect(afterLoad).not.toMatch(/launch_slot|print_timing/);
 	});
 
 	it('cancels the load of an engine on shared weights', async () => {

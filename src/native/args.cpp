@@ -6,7 +6,6 @@
 #include "common.h"
 #include "server-context.h"
 
-#include <cstdint>
 #include <mutex>
 #include <utility>
 
@@ -63,10 +62,6 @@ static std::vector<std::pair<const char *, std::string>> model_settings(const co
     for (const float f : params.tensor_split) {
         tensor_split += std::to_string(f) + ',';
     }
-    std::string fit_target;
-    for (const size_t t : params.fit_params_target) {
-        fit_target += std::to_string(t) + ',';
-    }
     std::string lora;
     for (const auto & adapter : params.lora_adapters) {
         lora += adapter.path + '*' + std::to_string(adapter.scale) + '\n';
@@ -80,10 +75,10 @@ static std::vector<std::pair<const char *, std::string>> model_settings(const co
     for (const auto type : params.speculative.types) {
         speculative += '\n' + std::to_string(type);
     }
-    // -c 0 sets it to UINT32_MAX, for a fitted context; a context size is checked apart
-    const common_params defaults{};
-    const int32_t fit_ctx = (uint32_t)params.fit_params_min_ctx == UINT32_MAX ? defaults.fit_params_min_ctx
-                                                                               : params.fit_params_min_ctx;
+    // a context with YaRN scaling of another factor than the model's writes a training context size into the model
+    const std::string rope_scaling = std::to_string(params.rope_scaling_type) + ' ' +
+                                     std::to_string(params.rope_freq_scale) + ' ' +
+                                     std::to_string(params.yarn_orig_ctx);
     return {
         {"-m (or another model source)", source(params.model)},
         {"--override-kv", kv_overrides},
@@ -97,13 +92,11 @@ static std::vector<std::pair<const char *, std::string>> model_settings(const co
         {"--split-mode", std::to_string(params.split_mode)},
         {"--main-gpu", std::to_string(params.main_gpu)},
         {"--tensor-split", tensor_split},
-        {"--fit-target", fit_target},
-        {"--fit-ctx", std::to_string(fit_ctx)},
         {"--lora", lora},
         {"--control-vector", control_vectors},
         {"--mmproj", source(params.mmproj)},
-        {"--nextn", std::to_string(params.load_mtp)},
-        {"speculative decoding (--spec-type, --model-draft, --mtp, ...)", speculative},
+        {"speculative decoding (--spec-type, --model-draft, ...)", speculative},
+        {"RoPE scaling (--rope-scaling, --rope-scale, --rope-freq-scale, --yarn-orig-ctx)", rope_scaling},
     };
 }
 
@@ -135,20 +128,27 @@ std::optional<args_error> parse_engine_args(const std::vector<std::string> & arg
 
     std::lock_guard<std::mutex> lock(parse_mutex);
     std::string error;
+    // parsed first, so that the engine's own args set the process-wide state that parsing sets (e.g. the log level)
+    common_params baseline;
+    if (shared_model != nullptr &&
+        !common_params_parse_no_exit(1, argv.data(), baseline, LLAMA_EXAMPLE_SERVER, error)) {
+        return args_error{first_line(error), false};
+    }
     if (!common_params_parse_no_exit((int)argv.size(), argv.data(), params, LLAMA_EXAMPLE_SERVER, error)) {
         return args_error{first_line(error), false};
     }
     if (shared_model != nullptr) {
-        common_params baseline;
-        if (!common_params_parse_no_exit(1, argv.data(), baseline, LLAMA_EXAMPLE_SERVER, error)) {
-            return args_error{first_line(error), false};
-        }
         if (auto flag = model_setting(params, baseline)) {
             return args_error{*flag + " can't be set on an engine that shares another engine's weights: the model is "
                                       "already loaded with that engine's settings",
                               false};
         }
         params.model.path = *shared_model;
+        // set by the environment or a config file, these would load models of the engine's own
+        const common_params defaults{};
+        params.mmproj = defaults.mmproj;
+        params.speculative.types = defaults.speculative.types;
+        params.speculative.draft.mparams = defaults.speculative.draft.mparams;
     }
     if (is_remote(params.model) || is_remote(params.mmproj) || is_remote(params.speculative.draft.mparams)) {
         return args_error{"downloading models isn't supported; pass local files (-m, --mmproj, --model-draft)", false};
@@ -175,7 +175,9 @@ std::optional<args_error> parse_engine_args(const std::vector<std::string> & arg
     server_prepare_params(params);
     if (shared_model != nullptr && params.n_ctx == 0) {
         // the model's training context, unfitted to the memory left, could be far larger than it
-        return args_error{"an engine that shares another engine's weights needs a context size (-c)", false};
+        return args_error{"an engine that shares another engine's weights needs a context size (a nonzero -c, or "
+                          "--kv-unified-per-slot without -c 0)",
+                          false};
     }
     return std::nullopt;
 }

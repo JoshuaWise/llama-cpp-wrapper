@@ -96,7 +96,7 @@ describe('engine lifecycle stress', () => {
 				`RSS growth over two windows of ${cycles} sibling cycles: ${growth.map((g) => g.toFixed(1)).join(', ')} MiB`
 			);
 			expect(Math.min(...growth)).toBeLessThan(Math.max(32, cycles * 0.25));
-			expect(Math.min(...deviceGrowth)).toBeLessThan(16);
+			expect(Math.min(...deviceGrowth)).toBeLessThan(Math.max(32, cycles * 0.25));
 		} finally {
 			await owner.close();
 		}

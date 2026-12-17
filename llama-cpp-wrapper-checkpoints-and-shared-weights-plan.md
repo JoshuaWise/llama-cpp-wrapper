@@ -253,7 +253,7 @@ A sibling takes the context-level arguments: everything that ends up in `llama_c
 
 - `-c`, `-np`, `-b`, `-ub`, `-ctk`/`-ctv`, `--kv-unified`, `-fa`;
 - `--ctx-checkpoints` and related flags, and `--cache-ram`;
-- sampling and reasoning defaults, `--chat-template`/`--chat-template-kwargs`/`--jinja`, and the RoPE context parameters;
+- sampling and reasoning defaults, `--chat-template`/`--chat-template-kwargs`/`--jinja`, and the RoPE context parameters other than scaling;
 - the existing GPU-only rules, which apply unchanged.
 
 Arguments that would load or change model-level state are rejected with a clear error, because the model is already loaded with the owner's settings:
@@ -262,7 +262,9 @@ Arguments that would load or change model-level state are rejected with a clear 
 - `--override-kv`, `--load-mode`, `-ot` and other tensor overrides, `--lora`, `--control-vector`;
 - `--mmproj`;
 - speculative decoding and MTP;
-- `--fit-target` and `--fit-ctx`, whose model-loading dry run doesn't apply: a sibling isn't fitted, so it needs `-c` (a nonzero context size) instead.
+- RoPE scaling (`--rope-scaling`, `--rope-scale`/`--rope-freq-scale`, `--yarn-orig-ctx`): a context with YaRN scaling of another factor than the model's writes its training context size into the model.
+
+`--fit` and its settings have no effect on a sibling, whose model isn't fitted, so it needs `-c` (a nonzero context size) instead.
 
 There's no consumer yet for multimodal input, speculation, or adapters on a sibling, so they stay rejected until one exists.
 
@@ -382,7 +384,9 @@ Status: done (patch 0015).
 
 - Model settings are compared with a parse of the environment and llama.cpp's config files alone, which the owner got too: only those the sibling sets otherwise are rejected.
 - Tests check when weights are freed with a count of loaded models, not device memory, which on a real GPU moves with other processes' use.
-- A sibling needs a nonzero `-c` (or `--kv-unified-per-slot`): unfitted, the model's training context could take far more memory than is left. `-c 0` also sets `--fit-ctx`'s value, which is checked only with a nonzero context size.
+- A sibling needs a nonzero `-c` (or `--kv-unified-per-slot`): unfitted, the model's training context could take far more memory than is left.
+- Projector and speculative settings from the environment or config files are cleared on a sibling, so that it never loads models of its own.
+- The environment and config files are parsed first, so that the sibling's own args set the process-wide state parsing sets (the log level).
 - Failed and aborted loads let go of the weights at once; the model's shared owner is allocated before the context gives it up, so an allocation failure can't free a model in use.
 - An engine loaded with `--lora` or `--control-vector` can't be shared: both apply to a context, so a sibling would silently run without them.
 - On lavapipe, device memory is the process's own host memory, and its free memory counts what the allocator keeps after a free as used; the tests measure device memory in use plus RSS around each close.
