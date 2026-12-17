@@ -33,7 +33,7 @@ index 5acfa66..4615f3a 100644
      int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
      int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
-index 70af684..c78479f 100644
+index 70af684..4bb2b98 100644
 --- a/tools/server/server-common.cpp
 +++ b/tools/server/server-common.cpp
 @@ -13,7 +13,9 @@
@@ -55,43 +55,42 @@ index 70af684..c78479f 100644
  #include <cstring>
  #include <type_traits>
  #include <atomic>
-@@ -1127,16 +1131,53 @@ server_tokens process_mtmd_prompt(
+@@ -1127,16 +1131,76 @@ server_tokens process_mtmd_prompt(
      return result;
  }
  
 -server_tokens tokenize_chat_prompt(
-+// tokenize_chat_prompt(), with the media files already loaded
-+// whether user input in a prompt holds the text of a control token: only then does reading it as text (rather than as
-+// the token) take tokenizing it apart from the template text, which tokenizes a prompt differently than as one text,
-+// e.g. with a space prefix at the start of each part (SentencePiece)
-+static bool has_control_text(const llama_vocab * vocab, const common_chat_prompt & prompt) {
-+    if (std::none_of(prompt.parts.begin(), prompt.parts.end(), [](const auto & part) { return part.is_input(); })) {
-+        return false;
-+    }
-+    // the texts the tokenizer reads as control tokens, by first byte
-+    std::array<std::vector<std::string>, 256> controls;
++server_control_texts::server_control_texts(const llama_vocab * vocab) {
 +    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
 +    for (llama_token id = 0; id < n_vocab; id++) {
++        // with special tokens not parsed, the tokenizer still reads user-defined tokens as such
 +        if (llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN)) {
-+            const char * text = llama_vocab_get_text(vocab, id);
-+            if (text != nullptr && text[0] != '\0') {
-+                controls[(unsigned char) text[0]].emplace_back(text);
++            const std::string text = llama_vocab_get_text(vocab, id);
++            if (!text.empty() && texts.insert(text).second) {
++                first[(unsigned char) text[0]] = true;
++                n_max = std::max(n_max, text.size());
++                if (std::find(lengths.begin(), lengths.end(), text.size()) == lengths.end()) {
++                    lengths.push_back(text.size());
++                }
 +            }
 +        }
 +    }
-+    // an occurrence counts if any of it is user input, also when it reaches into template text
-+    const std::string text = prompt.str();
-+    std::vector<size_t> n_input(text.size() + 1, 0); // user input characters before each position
-+    size_t pos = 0;
-+    for (const auto & part : prompt.parts) {
-+        for (size_t i = 0; i < part.text.size(); i++, pos++) {
-+            n_input[pos + 1] = n_input[pos] + (part.is_input() ? 1 : 0);
-+        }
++    std::sort(lengths.begin(), lengths.end());
++}
++
++bool server_control_texts::overlaps(const std::string & text, size_t from, size_t to) const {
++    if (n_max == 0 || from >= to) {
++        return false;
 +    }
-+    for (size_t i = 0; i < text.size(); i++) {
-+        for (const auto & control : controls[(unsigned char) text[i]]) {
-+            const size_t end = std::min(text.size(), i + control.size());
-+            if (n_input[end] > n_input[i] && text.compare(i, control.size(), control) == 0) {
++    for (size_t i = from >= n_max - 1 ? from - (n_max - 1) : 0; i < to; i++) {
++        if (!first[(unsigned char) text[i]]) {
++            continue;
++        }
++        for (const size_t len : lengths) {
++            if (i + len > text.size()) {
++                break;
++            }
++            if (i + len > from && texts.count(text.substr(i, len)) > 0) {
 +                return true;
 +            }
 +        }
@@ -99,7 +98,31 @@ index 70af684..c78479f 100644
 +    return false;
 +}
 +
-+// by_parts: user input and template text are tokenized apart, so that special tokens in user input read as text
++// the parts of a rendered chat prompt that are tokenized on their own: each user input holding the text of a control
++// token, which must read as text, and the text between them, special tokens parsed (all of it as one without
++// control texts to look for); text before such an input keeps the tokens it has without it, but for its last one
++static common_chat_prompt chat_prompt_segments(const common_chat_prompt & prompt, const server_control_texts * controls) {
++    if (controls == nullptr) {
++        return common_chat_prompt(prompt.str());
++    }
++    const std::string text = prompt.str();
++    common_chat_prompt res;
++    size_t pos = 0;
++    for (const auto & part : prompt.parts) {
++        const size_t end = pos + part.text.size();
++        if (part.is_input() && controls->overlaps(text, pos, end)) {
++            res.parts.push_back({ part.text, COMMON_CHAT_MARK_INPUT });
++        } else if (!res.parts.empty() && !res.parts.back().is_input()) {
++            res.parts.back().text += part.text;
++        } else {
++            res.parts.push_back({ part.text, 0 });
++        }
++        pos = end;
++    }
++    return res;
++}
++
++// tokenize_chat_prompt(), with the media files already loaded
 +static server_tokens tokenize_chat_prompt_loaded(
          const llama_vocab * vocab,
          mtmd_context * mctx,
@@ -111,12 +134,12 @@ index 70af684..c78479f 100644
 -    // with chat_input_special, the whole prompt is one template part
 -    const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt();
 +        const std::vector<const mtmd_bitmap *> & bitmaps,
-+        bool by_parts) {
-+    const common_chat_prompt prompt = by_parts ? session.prompt() : common_chat_prompt(session.prompt().str());
++        const server_control_texts * input_controls) {
++    const common_chat_prompt prompt = chat_prompt_segments(session.prompt(), input_controls);
  
      if (mctx == nullptr) {
          // BOS and EOS go around the whole sequence, not around each part (same as mtmd_tokenize)
-@@ -1181,22 +1222,17 @@ server_tokens tokenize_chat_prompt(
+@@ -1181,22 +1245,17 @@ server_tokens tokenize_chat_prompt(
      }
  
      const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
@@ -142,7 +165,7 @@ index 70af684..c78479f 100644
          } else {
              texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ false, /* parse_special */ !segs[i].is_input };
              parts[i] = { &texts[i], nullptr };
-@@ -1211,6 +1247,177 @@ server_tokens tokenize_chat_prompt(
+@@ -1211,6 +1270,178 @@ server_tokens tokenize_chat_prompt(
      return server_tokens(chunks, true);
  }
  
@@ -151,17 +174,17 @@ index 70af684..c78479f 100644
 +        mtmd_context * mctx,
 +        const common_chat_session & session,
 +        const std::vector<raw_buffer> & files,
-+        bool chat_input_special,
++        const server_control_texts * input_controls,
 +        const mtmd_helper_init_opt & init_opt,
 +        bool is_placeholder) {
 +    if (mctx == nullptr) {
-+        return tokenize_chat_prompt_loaded(vocab, mctx, session, {}, !chat_input_special && has_control_text(vocab, session.prompt()));
++        return tokenize_chat_prompt_loaded(vocab, mctx, session, {}, input_controls);
 +    }
 +    // these will be freed upon going out of scope
 +    mtmd::bitmaps bitmaps;
 +    std::vector<mtmd_helper::video_ptr> videos;
 +    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
-+    return tokenize_chat_prompt_loaded(vocab, mctx, session, bitmaps.c_ptr(), !chat_input_special && has_control_text(vocab, session.prompt()));
++    return tokenize_chat_prompt_loaded(vocab, mctx, session, bitmaps.c_ptr(), input_controls);
 +}
 +
 +std::vector<std::pair<int32_t, std::vector<std::string>>> server_checkpoint_positions(
@@ -171,7 +194,7 @@ index 70af684..c78479f 100644
 +        const server_tokens & prompt,
 +        const std::vector<server_checkpoint_probe> & probes,
 +        const std::vector<raw_buffer> & files,
-+        bool chat_input_special,
++        const server_control_texts * input_controls,
 +        const mtmd_helper_init_opt & init_opt) {
 +    // the tokens of a prompt, with LLAMA_TOKEN_NULL for media
 +    const auto flat = [](const server_tokens & t) {
@@ -183,11 +206,8 @@ index 70af684..c78479f 100644
 +    };
 +    const llama_tokens tokens = flat(prompt);
 +
-+    // the parts of a prompt that are tokenized on their own: template text and user input, or all of it as one; the
-+    // renders are tokenized as the prompt is
-+    const bool by_parts = !chat_input_special && has_control_text(vocab, session.prompt());
 +    const auto parts_of = [&](const common_chat_session & s) {
-+        return by_parts ? s.prompt() : common_chat_prompt(s.prompt().str());
++        return chat_prompt_segments(s.prompt(), input_controls);
 +    };
 +
 +    // a text-only render only needs tokenizing from where its tokens can start to differ from the prompt's: the start of
@@ -197,7 +217,7 @@ index 70af684..c78479f 100644
 +    const bool by_text = files.empty();
 +    common_chat_prompt parts;
 +    std::string text;
-+    std::vector<size_t> offsets; // the start of each token in the text, as far as the tokens spell it out
++    std::vector<size_t> offsets; // the start of each token in the text, as far as the tokens spell it out, then its end
 +    size_t first = 0;            // tokens before the text (BOS)
 +    if (by_text) {
 +        parts = parts_of(session);
@@ -214,6 +234,7 @@ index 70af684..c78479f 100644
 +            offsets.push_back(pos);
 +            pos += piece.size();
 +        }
++        offsets.push_back(pos); // the end of the last token spelled out
 +    }
 +
 +    // the tokens of the parts of a render from a text position on
@@ -262,12 +283,13 @@ index 70af684..c78479f 100644
 +                c += part.text.size();
 +            }
 +            const size_t n_common = std::mismatch(text.begin(), text.begin() + std::min(text.size(), render_text.size()), render_text.begin()).first - text.begin();
-+            for (size_t i = std::upper_bound(offsets.begin(), offsets.end(), n_common) - offsets.begin(); i > 0; i--) {
++            // a control token only where the render has it too: whole within the common text
++            for (size_t i = std::upper_bound(offsets.begin(), offsets.end() - 1, n_common) - offsets.begin(); i > 0; i--) {
 +                const size_t at = offsets[i - 1];
 +                if (at < c) {
 +                    break;
 +                }
-+                if (at == c || (!is_input && llama_vocab_is_control(vocab, tokens[first + i - 1]))) {
++                if (at == c || (!is_input && offsets[i] <= n_common && llama_vocab_is_control(vocab, tokens[first + i - 1]))) {
 +                    start     = first + i - 1;
 +                    other     = tokenize_from(render_parts, at);
 +                    tokenized = true;
@@ -278,7 +300,7 @@ index 70af684..c78479f 100644
 +        if (!tokenized) {
 +            std::vector<const mtmd_bitmap *> used = bitmaps.c_ptr();
 +            used.resize(std::min(used.size(), n_files));
-+            other = flat(tokenize_chat_prompt_loaded(vocab, by_text ? nullptr : mctx, render, used, by_parts));
++            other = flat(tokenize_chat_prompt_loaded(vocab, by_text ? nullptr : mctx, render, used, input_controls));
 +        }
 +        // at least one token must remain to be evaluated after the checkpoint
 +        const size_t n_max = tokens.empty() ? 0 : tokens.size() - 1;
@@ -296,6 +318,8 @@ index 70af684..c78479f 100644
 +            for (const auto & render : probe.renders) {
 +                n = std::min(n, common_prefix(render, probe.n_files));
 +            }
++        } catch (const std::bad_alloc &) {
++            throw;
 +        } catch (const std::exception & e) {
 +            // e.g. a template that keeps the media of the last user message only
 +            SRV_WRN("checkpoint '%s' is skipped, its probe cannot be tokenized: %s\n", probe.names.front().c_str(), e.what());
@@ -320,7 +344,7 @@ index 70af684..c78479f 100644
  /**
   * tokenize a single input "prompt" object
   * use tokenize_input_prompts() if the input could be an array.
-@@ -1514,6 +1721,34 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
+@@ -1514,6 +1745,34 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
      return process_mtmd_prompt(mctx, prompt, files, init_opt);
  }
  
@@ -355,7 +379,7 @@ index 70af684..c78479f 100644
  // used by /chat/completions endpoint
  json oaicompat_chat_params_parse(
      const llama_vocab * vocab,
-@@ -1521,7 +1756,8 @@ json oaicompat_chat_params_parse(
+@@ -1521,7 +1780,8 @@ json oaicompat_chat_params_parse(
      const server_chat_params & opt,
      std::vector<raw_buffer> & out_files,
      common_chat_session & out_session,
@@ -365,7 +389,7 @@ index 70af684..c78479f 100644
  {
      json llama_params;
  
-@@ -1593,7 +1829,10 @@ json oaicompat_chat_params_parse(
+@@ -1593,7 +1853,10 @@ json oaicompat_chat_params_parse(
      }
      // new marker for each request, so the user cannot type it in the message text
      const std::string media_marker = get_media_marker(false);
@@ -376,7 +400,7 @@ index 70af684..c78479f 100644
          std::string role = json_value(msg, "role", std::string());
          if (role != "assistant" && !msg.contains("content")) {
              throw std::invalid_argument("All non-assistant messages must contain 'content'");
-@@ -1628,27 +1867,11 @@ json oaicompat_chat_params_parse(
+@@ -1628,27 +1891,11 @@ json oaicompat_chat_params_parse(
      inputs.grammar                = grammar;
      inputs.use_jinja              = opt.use_jinja;
      inputs.parallel_tool_calls    = json_value(body, "parallel_tool_calls", caps.at("supports_parallel_tool_calls").get<bool>());
@@ -409,7 +433,7 @@ index 70af684..c78479f 100644
      inputs.reasoning_format = opt.reasoning_format;
      if (body.contains("reasoning_format")) {
          inputs.reasoning_format = common_reasoning_format_from_name(body.at("reasoning_format").get<std::string>());
-@@ -1710,6 +1933,100 @@ json oaicompat_chat_params_parse(
+@@ -1710,6 +1957,104 @@ json oaicompat_chat_params_parse(
      session_params.media_marker = media_marker;
      out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
  
@@ -474,8 +498,12 @@ index 70af684..c78479f 100644
 +                    nexts.push_back(next);
 +                }
 +            }
++            // the inputs without their messages, then the messages up to it (not a copy of them all)
++            std::vector<common_chat_msg> messages;
++            std::swap(messages, inputs.messages);
 +            common_chat_templates_inputs probe_inputs = inputs;
-+            probe_inputs.messages.resize(index + 1);
++            std::swap(messages, inputs.messages);
++            probe_inputs.messages.assign(inputs.messages.begin(), inputs.messages.begin() + index + 1);
 +            for (auto & next : nexts) {
 +                next.content = "\x01";
 +                common_chat_templates_inputs next_inputs = probe_inputs;
@@ -511,10 +539,61 @@ index 70af684..c78479f 100644
  
      // Reasoning budget: pass parameters through to sampling layer
 diff --git a/tools/server/server-common.h b/tools/server/server-common.h
-index d3b61dc..1a7f0f9 100644
+index d3b61dc..dab235f 100644
 --- a/tools/server/server-common.h
 +++ b/tools/server/server-common.h
-@@ -391,19 +391,44 @@ struct server_chat_params {
+@@ -10,6 +10,7 @@
+ 
+ #include "json.h"
+ 
++#include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
+@@ -19,6 +20,7 @@
+ #include <functional>
+ #include <mutex>
+ #include <thread>
++#include <unordered_set>
+ #include <queue>
+ #include <string>
+ #include <vector>
+@@ -328,7 +330,24 @@ server_tokens process_mtmd_prompt(
+ // decode one media url (http/file/data-uri) into out_files; throws on failure
+ void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
+ 
+-// tokenize a rendered chat prompt, user input parts are tokenized without special tokens unless chat_input_special is set
++// the texts the tokenizer reads as control tokens, to find in user input that must read as text
++struct server_control_texts {
++    server_control_texts() = default;
++    explicit server_control_texts(const llama_vocab * vocab);
++
++    // whether an occurrence of one in text overlaps [from, to)
++    bool overlaps(const std::string & text, size_t from, size_t to) const;
++
++private:
++    std::unordered_set<std::string> texts;
++    std::vector<size_t>             lengths; // the distinct lengths, ascending
++    std::array<bool, 256>           first{}; // the first bytes
++    size_t                          n_max = 0;
++};
++
++// tokenize a rendered chat prompt
++// input_controls: if set, user input holding the text of a control token is tokenized apart, without special tokens
++//                 (see --no-chat-input-special); else special tokens in user input are parsed
+ // only the session's media marker is replaced by files, other markers are normal text
+ // see process_mtmd_prompt() for is_placeholder
+ server_tokens tokenize_chat_prompt(
+@@ -336,7 +355,7 @@ server_tokens tokenize_chat_prompt(
+                                         mtmd_context * mctx,
+                                         const common_chat_session & session,
+                                         const std::vector<raw_buffer> & files,
+-                                        bool chat_input_special,
++                                        const server_control_texts * input_controls,
+                                         const mtmd_helper_init_opt & init_opt,
+                                         bool is_placeholder = false);
+ 
+@@ -391,19 +410,44 @@ struct server_chat_params {
      bool media_allow_private_urls = false;
      bool force_pure_content = false;
      std::string json_schema;
@@ -555,13 +634,13 @@ index d3b61dc..1a7f0f9 100644
 +    const server_tokens & prompt,
 +    const std::vector<server_checkpoint_probe> & probes,
 +    const std::vector<raw_buffer> & files,
-+    bool chat_input_special,
++    const server_control_texts * input_controls,
 +    const mtmd_helper_init_opt & init_opt);
  
  // used by /embeddings endpoint, content has the same format as a chat message content array
  server_tokens tokenize_oai_content_array(
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index cbd9cec..726743e 100644
+index cbd9cec..f6d8928 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -33,6 +33,7 @@
@@ -593,7 +672,30 @@ index cbd9cec..726743e 100644
          };
  
          const auto & ptask = task ? task : task_prev;
-@@ -1798,7 +1808,9 @@ private:
+@@ -1063,6 +1073,14 @@ public:
+     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
+     const llama_vocab * vocab = nullptr;
+ 
++    // the vocab's control token texts, found in user input that reads as text
++    server_control_texts control_texts;
++
++    // see tokenize_chat_prompt()
++    const server_control_texts * input_controls() const {
++        return params_base.chat_input_special ? nullptr : &control_texts;
++    }
++
+     // prompt of the "asr" chat template, for live ASR
+     llama_tokens asr_prompt;
+ 
+@@ -1375,6 +1393,7 @@ private:
+         }
+ 
+         vocab = llama_model_get_vocab(model_tgt);
++        control_texts = server_control_texts(vocab);
+ 
+         is_enc_dec = llama_model_has_encoder(model_tgt) && llama_model_has_decoder(model_tgt);
+         if (is_enc_dec && params_base.n_parallel != 1) {
+@@ -1798,7 +1817,9 @@ private:
                  /* media_path            */ params_base.media_path,
                  /* media_allow_private   */ params_base.media_allow_private_urls,
                  /* force_pure_content    */ params_base.force_pure_content_parser,
@@ -604,7 +706,7 @@ index cbd9cec..726743e 100644
              };
  
              {
-@@ -2038,6 +2050,35 @@ private:
+@@ -2038,6 +2059,35 @@ private:
              return false;
          }
  
@@ -640,7 +742,7 @@ index cbd9cec..726743e 100644
          SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
  
          if (task.type == SERVER_TASK_TYPE_TTS) {
-@@ -2740,10 +2781,12 @@ private:
+@@ -2740,10 +2790,12 @@ private:
      }
  
      // n_tokens_cur: the number of tokens added to the batch for the current slot
@@ -655,7 +757,7 @@ index cbd9cec..726743e 100644
          // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
          {
              const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
-@@ -2756,6 +2799,7 @@ private:
+@@ -2756,6 +2808,7 @@ private:
                  const bool keep =
                      cur.id_task == id_task ||
                      it == slot.prompt.checkpoints.begin() ||
@@ -663,7 +765,7 @@ index cbd9cec..726743e 100644
                      cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
                      cur.n_tokens + params_base.checkpoint_min_step <= next;
  
-@@ -2763,7 +2807,7 @@ private:
+@@ -2763,7 +2816,7 @@ private:
                      SLT_TRC(slot, "erasing context checkpoint too close to a later one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                              cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
  
@@ -672,7 +774,7 @@ index cbd9cec..726743e 100644
                      continue;
                  }
  
-@@ -2771,23 +2815,19 @@ private:
+@@ -2771,23 +2824,19 @@ private:
              }
          }
  
@@ -704,7 +806,7 @@ index cbd9cec..726743e 100644
                  } else {
                      ++it;
                  }
-@@ -2809,12 +2849,72 @@ private:
+@@ -2809,12 +2858,72 @@ private:
          // stash the draft's speculative state with the checkpoint
          common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
  
@@ -780,7 +882,7 @@ index cbd9cec..726743e 100644
      }
  
      // checkpoints are appended to the slot save file, after the llama state payload
-@@ -2947,6 +3047,7 @@ private:
+@@ -2947,6 +3056,7 @@ private:
              }
          }
          slot.prompt.checkpoints.assign(checkpoints.begin(), checkpoints.end());
@@ -788,7 +890,7 @@ index cbd9cec..726743e 100644
          SLT_INF(slot, "restored %zu context checkpoint(s) from '%s'\n", slot.prompt.checkpoints.size(), filepath.c_str());
          return n_read;
      }
-@@ -4320,7 +4421,7 @@ private:
+@@ -4320,7 +4430,7 @@ private:
                                      const auto & cur = **it;
                                      if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
                                          SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
@@ -797,7 +899,7 @@ index cbd9cec..726743e 100644
                                      } else {
                                          ++it;
                                      }
-@@ -4335,6 +4436,22 @@ private:
+@@ -4335,6 +4445,22 @@ private:
                              SLT_WRN(slot, "n_past was set to %d\n", n_past);
                          }
  
@@ -820,7 +922,7 @@ index cbd9cec..726743e 100644
                          slot.stats.n_prompt_cached    = n_past;
                          slot.stats.n_prompt_processed = 0;
  
-@@ -4440,6 +4557,13 @@ private:
+@@ -4440,6 +4566,13 @@ private:
                              break;
                          }
  
@@ -834,7 +936,7 @@ index cbd9cec..726743e 100644
                          // process the mtmd chunk
                          // note: it submits its own decode, potentially be async
                          //       so the timing is queued and flushed on the next sync
-@@ -4476,6 +4600,16 @@ private:
+@@ -4476,6 +4609,16 @@ private:
                      const auto & spans = slot.task->params.message_spans;
                      const auto last_user_pos = spans.last_user_message_pos();
  
@@ -851,7 +953,7 @@ index cbd9cec..726743e 100644
                      const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
  
                      // add prompt tokens for processing in the current batch
-@@ -4515,6 +4649,11 @@ private:
+@@ -4515,6 +4658,11 @@ private:
                          slot.set_batch_decision(batch, slot.prompt.n_tokens());
                          slot.prompt.tokens.push_back(cur_tok);
  
@@ -863,7 +965,7 @@ index cbd9cec..726743e 100644
                          // break at the last user message, or at user messages at least min step past the last checkpoint
                          if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                              const auto pos = slot.prompt.n_tokens();
-@@ -4604,7 +4743,9 @@ private:
+@@ -4604,7 +4752,9 @@ private:
  
                      // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                      //       yet processed and therefore it is not part of the checkpoint.
@@ -874,7 +976,7 @@ index cbd9cec..726743e 100644
                          create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                      }
                  }
-@@ -5386,7 +5527,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5386,7 +5536,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
              const json & data,
              const std::vector<raw_buffer> & files,
              task_response_type res_type,
@@ -884,13 +986,22 @@ index cbd9cec..726743e 100644
      GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
  
      auto res = create_response();
-@@ -5456,6 +5598,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5425,7 +5576,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+ 
+         if (chat_session.has_template()) {
+             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
+-            inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
++            inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, ctx_server.input_controls(), ctx_server.init_opt));
+         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+             // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
+             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
+@@ -5456,6 +5607,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
  
              task.apply_chat_session(chat_session);
  
 +            if (!checkpoint_probes.empty()) {
 +                const auto positions = server_checkpoint_positions(ctx_server.vocab, ctx_server.mctx, chat_session, task.tokens,
-+                                                                   checkpoint_probes, files, params.chat_input_special, ctx_server.init_opt);
++                                                                   checkpoint_probes, files, ctx_server.input_controls(), ctx_server.init_opt);
 +                for (const auto & [n_tokens, names] : positions) {
 +                    task.params.named_checkpoints.push_back({ n_tokens, names });
 +                }
@@ -901,7 +1012,7 @@ index cbd9cec..726743e 100644
              task.id_slot = json_value(data, "id_slot", -1);
              sse_ping_interval = task.params.sse_ping_interval;
  
-@@ -6109,19 +6261,23 @@ void server_routes::init_routes() {
+@@ -6109,19 +6270,23 @@ void server_routes::init_routes() {
          std::vector<raw_buffer> files;
          json body = json::parse(req.body);
          common_chat_session session;
@@ -927,6 +1038,15 @@ index cbd9cec..726743e 100644
      };
  
      this->post_chat_completions_tok = [this](const server_http_req & req) {
+@@ -7364,7 +7529,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
+             files,
+             session);
+ 
+-    size_t n_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true).size();
++    size_t n_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files, ctx_server.input_controls(), ctx_server.init_opt, /* is_placeholder */ true).size();
+ 
+     json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};
+     if (is_oai) {
 diff --git a/tools/server/server-context.h b/tools/server/server-context.h
 index 0cef9f4..bf90707 100644
 --- a/tools/server/server-context.h

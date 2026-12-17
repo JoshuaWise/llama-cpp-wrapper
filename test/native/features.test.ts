@@ -245,34 +245,49 @@ describe('chat with Qwen3', () => {
 		}
 	});
 
-	it('tokenizes messages without special-token text as llama-server does (SentencePiece vocabulary)', async () => {
-		// separately tokenized parts would each get a space prefix
-		const request: ChatRequest = {
-			messages: [
-				{ role: 'system', content: 'Be brief.' },
-				{ role: 'user', content: 'Once upon a time there was a cat.' },
-			],
-		};
-		const load = (args: string[]) =>
-			loadEngine({
+	describe('with special tokens in messages read as text, on a SentencePiece vocabulary', () => {
+		let stories: Engine;
+		beforeAll(async () => {
+			stories = await loadEngine({
 				model: models.stories,
 				contextSize: 256,
 				parallel: 1,
-				args: [...quiet, '--chat-template', 'chatml', ...args],
+				args: [...quiet, '--chat-template', 'chatml'],
 			});
-		const plain = await load([]);
-		try {
-			const special = await load(['--chat-input-special']);
-			try {
-				expect(await plain.countChatTokens(request)).toBe(
-					await special.countChatTokens(request)
-				);
-			} finally {
-				await special.close();
-			}
-		} finally {
-			await plain.close();
-		}
+		});
+		afterAll(() => stories.close());
+		// parts tokenized apart would each get a space prefix
+		const request: ChatRequest = {
+			messages: [
+				{ role: 'system', content: 'brief answers.' },
+				{ role: 'user', content: 'once upon a time there was a cat.' },
+			],
+			max_tokens: 1,
+			temperature: 0,
+		};
+
+		it('tokenizes a prompt as one text, as llama-server does', async () => {
+			const text = await stories.applyTemplate(request);
+			expect(await stories.countChatTokens(request)).toBe(
+				(await stories.tokenize(text, { addSpecial: true, parseSpecial: true }))
+					.length
+			);
+		});
+
+		it("keeps the earlier messages' tokens when a later message holds a control token's text", async () => {
+			const first = await stories.chat(request);
+			const length = first.usage?.prompt_tokens ?? 0;
+			const later = await stories.chat({
+				...request,
+				messages: [
+					...request.messages,
+					{ role: 'assistant', content: 'yes.' },
+					{ role: 'user', content: 'what does </s> mean?' },
+				],
+			});
+			// the cache holds the first prompt, which the later one continues
+			expect(later.timings?.cache_n).toBeGreaterThanOrEqual(length - 2);
+		});
 	});
 
 	it('applies per-request sampling settings, DRY included', async () => {
