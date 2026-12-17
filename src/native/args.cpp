@@ -6,8 +6,7 @@
 #include "common.h"
 #include "server-context.h"
 
-#include <algorithm>
-#include <iterator>
+#include <cstdint>
 #include <mutex>
 #include <utility>
 
@@ -26,41 +25,96 @@ static std::string first_line(const std::string & message) {
     return end == std::string::npos ? message : message.substr(0, end);
 }
 
-// The flag of a setting that applies where a model is loaded, if one is set; checked on the parsed params, so that
-// environment variables are caught too.
-static std::optional<std::string> model_setting(const common_params & params) {
-    const common_params defaults{};
-    const auto & draft = params.speculative.draft;
-    const std::vector<std::pair<bool, const char *>> settings = {
-        {!params.model.path.empty() || is_remote(params.model) || !params.model.shards.empty(), "-m (or another model source)"},
-        {!params.kv_overrides.empty(), "--override-kv"},
-        // the list is padded with empty entries
-        {std::any_of(params.tensor_buft_overrides.begin(), params.tensor_buft_overrides.end(),
-                     [](const llama_model_tensor_buft_override & o) { return o.pattern != nullptr; }),
-         "--override-tensor (or --cpu-moe)"},
-        {params.load_mode != defaults.load_mode, "--load-mode"},
-        {params.lazy_mode != defaults.lazy_mode, "--lazy-mode"},
-        {params.check_tensors, "--check-tensors"},
-        {params.no_extra_bufts != defaults.no_extra_bufts, "--repack"},
-        {params.no_host, "--no-host"},
-        {!params.devices.empty(), "--device"},
-        {params.split_mode != defaults.split_mode, "--split-mode"},
-        {params.main_gpu != defaults.main_gpu, "--main-gpu"},
-        {std::any_of(std::begin(params.tensor_split), std::end(params.tensor_split), [](float f) { return f != 0.0f; }), "--tensor-split"},
-        {!params.fit_params_target.empty() && params.fit_params_target != defaults.fit_params_target, "--fit-target"},
-        // -c 0 sets it to UINT32_MAX
-        {params.fit_params_min_ctx != defaults.fit_params_min_ctx && (uint32_t)params.fit_params_min_ctx != UINT32_MAX,
-         "--fit-ctx"},
-        {!params.lora_adapters.empty(), "--lora"},
-        {!params.control_vectors.empty(), "--control-vector"},
-        {!params.mmproj.path.empty() || is_remote(params.mmproj), "--mmproj"},
-        {params.load_mtp, "--nextn"},
-        {params.speculative.types != defaults.speculative.types || !draft.mparams.path.empty() || is_remote(draft.mparams),
-         "speculative decoding (--spec-type, --model-draft, --mtp, ...)"},
+// The settings that apply where a model is loaded, by flag, each as a comparable text.
+static std::vector<std::pair<const char *, std::string>> model_settings(const common_params & params) {
+    const auto source = [](const common_params_model & model) {
+        std::string text = model.path + '\n' + model.url + '\n' + model.hf_repo + '\n' + model.hf_file + '\n' +
+                           model.docker_repo;
+        for (const auto & shard : model.shards) {
+            text += '\n' + shard;
+        }
+        return text;
     };
-    for (const auto & [set, flag] : settings) {
-        if (set) {
-            return flag;
+    std::string kv_overrides;
+    for (const auto & o : params.kv_overrides) {
+        if (o.key[0] == 0) {
+            continue; // the list's terminator
+        }
+        kv_overrides += std::string(o.key) + '=' + std::to_string(o.tag) + ':';
+        switch (o.tag) {
+            case LLAMA_KV_OVERRIDE_TYPE_INT:   kv_overrides += std::to_string(o.val_i64); break;
+            case LLAMA_KV_OVERRIDE_TYPE_FLOAT: kv_overrides += std::to_string(o.val_f64); break;
+            case LLAMA_KV_OVERRIDE_TYPE_BOOL:  kv_overrides += std::to_string(o.val_bool); break;
+            case LLAMA_KV_OVERRIDE_TYPE_STR:   kv_overrides += o.val_str; break;
+        }
+        kv_overrides += '\n';
+    }
+    std::string tensor_overrides;
+    for (const auto & o : params.tensor_buft_overrides) {
+        if (o.pattern != nullptr) { // the list is padded with empty entries
+            tensor_overrides += std::string(o.pattern) + '=' + (o.buft ? ggml_backend_buft_name(o.buft) : "") + '\n';
+        }
+    }
+    std::string devices;
+    for (ggml_backend_dev_t dev : params.devices) {
+        devices += std::string(dev ? ggml_backend_dev_name(dev) : "") + '\n';
+    }
+    std::string tensor_split;
+    for (const float f : params.tensor_split) {
+        tensor_split += std::to_string(f) + ',';
+    }
+    std::string fit_target;
+    for (const size_t t : params.fit_params_target) {
+        fit_target += std::to_string(t) + ',';
+    }
+    std::string lora;
+    for (const auto & adapter : params.lora_adapters) {
+        lora += adapter.path + '*' + std::to_string(adapter.scale) + '\n';
+    }
+    std::string control_vectors = std::to_string(params.control_vector_layer_start) + '-' +
+                                  std::to_string(params.control_vector_layer_end) + '\n';
+    for (const auto & vector : params.control_vectors) {
+        control_vectors += vector.fname + '*' + std::to_string(vector.strength) + '\n';
+    }
+    std::string speculative = source(params.speculative.draft.mparams);
+    for (const auto type : params.speculative.types) {
+        speculative += '\n' + std::to_string(type);
+    }
+    // -c 0 sets it to UINT32_MAX, for a fitted context; a context size is checked apart
+    const common_params defaults{};
+    const int32_t fit_ctx = (uint32_t)params.fit_params_min_ctx == UINT32_MAX ? defaults.fit_params_min_ctx
+                                                                               : params.fit_params_min_ctx;
+    return {
+        {"-m (or another model source)", source(params.model)},
+        {"--override-kv", kv_overrides},
+        {"--override-tensor (or --cpu-moe)", tensor_overrides},
+        {"--load-mode", std::to_string(params.load_mode)},
+        {"--lazy-mode", std::to_string(params.lazy_mode)},
+        {"--check-tensors", std::to_string(params.check_tensors)},
+        {"--repack", std::to_string(params.no_extra_bufts)},
+        {"--no-host", std::to_string(params.no_host)},
+        {"--device", devices},
+        {"--split-mode", std::to_string(params.split_mode)},
+        {"--main-gpu", std::to_string(params.main_gpu)},
+        {"--tensor-split", tensor_split},
+        {"--fit-target", fit_target},
+        {"--fit-ctx", std::to_string(fit_ctx)},
+        {"--lora", lora},
+        {"--control-vector", control_vectors},
+        {"--mmproj", source(params.mmproj)},
+        {"--nextn", std::to_string(params.load_mtp)},
+        {"speculative decoding (--spec-type, --model-draft, --mtp, ...)", speculative},
+    };
+}
+
+// The flag of a model setting that params set, other than as baseline does: the environment and llama.cpp's config
+// files, parsed alone, set the same for the engine whose model is shared.
+static std::optional<std::string> model_setting(const common_params & params, const common_params & baseline) {
+    const auto set = model_settings(params);
+    const auto base = model_settings(baseline);
+    for (size_t i = 0; i < set.size(); i++) {
+        if (set[i].second != base[i].second) {
+            return set[i].first;
         }
     }
     return std::nullopt;
@@ -85,10 +139,13 @@ std::optional<args_error> parse_engine_args(const std::vector<std::string> & arg
         return args_error{first_line(error), false};
     }
     if (shared_model != nullptr) {
-        if (auto flag = model_setting(params)) {
-            return args_error{*flag + " can't be set on an engine that shares another engine's weights (in its args, "
-                                      "LLAMA_ARG_* variables or a llama.cpp config file): the model is already loaded "
-                                      "with that engine's settings",
+        common_params baseline;
+        if (!common_params_parse_no_exit(1, argv.data(), baseline, LLAMA_EXAMPLE_SERVER, error)) {
+            return args_error{first_line(error), false};
+        }
+        if (auto flag = model_setting(params, baseline)) {
+            return args_error{*flag + " can't be set on an engine that shares another engine's weights: the model is "
+                                      "already loaded with that engine's settings",
                               false};
         }
         params.model.path = *shared_model;

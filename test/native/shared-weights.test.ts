@@ -52,16 +52,19 @@ const text = (result: { parts: ReadonlyArray<{ text: string }> }) =>
 
 describe('an engine on another engine’s weights', () => {
 	it('allocates no second copy of the weights', async () => {
+		const models = native().liveModels();
 		const before = memoryInUse();
 		const main = await loadEngine(owner);
 		try {
 			const afterOwner = memoryInUse();
 			const utility = await loadEngine(sibling(main));
 			const siblingCost = memoryInUse() - afterOwner;
+			expect(native().liveModels()).toBe(models + 1);
 			await utility.close();
 			const beforeSecond = memoryInUse();
 			const second = await loadEngine({ ...owner, contextSize: 1024, parallel: 2 });
 			const secondCost = memoryInUse() - beforeSecond;
+			expect(native().liveModels()).toBe(models + 2);
 			await second.close();
 			const ownerCost = afterOwner - before;
 			// the device reports its memory use
@@ -178,6 +181,8 @@ describe('an engine on another engine’s weights', () => {
 		// compared across engines and slots: without the cache, every answer is computed alike
 		const short = ask('Say hi.', { cache_prompt: false });
 
+		const models = native().liveModels();
+
 		// the sibling closes while the owner generates
 		let main = await loadEngine(owner);
 		let utility = await loadEngine(sibling(main));
@@ -190,9 +195,8 @@ describe('an engine on another engine’s weights', () => {
 		utility = await loadEngine(sibling(main));
 		const hi = text(await utility.chat(short));
 		generation = utility.chat(long);
-		const beforeOwnerClose = memoryInUse();
 		await main.close();
-		expect(beforeOwnerClose - memoryInUse()).toBeLessThan(lfm2Size * 0.5);
+		expect(native().liveModels()).toBe(models + 1);
 		expect((await generation).usage?.completion_tokens).toBe(300);
 		expect(text(await utility.chat(short))).toBe(hi);
 
@@ -200,9 +204,8 @@ describe('an engine on another engine’s weights', () => {
 		const third = await loadEngine(sibling(utility));
 		await utility.close();
 		expect(text(await third.chat(short))).toBe(hi);
-		const beforeLastClose = memoryInUse();
 		await third.close();
-		expect(beforeLastClose - memoryInUse()).toBeGreaterThan(lfm2Size * 0.8);
+		expect(native().liveModels()).toBe(models);
 
 		// no sibling of a closed engine
 		main = await loadEngine(owner);
@@ -268,6 +271,8 @@ describe('an engine on another engine’s weights', () => {
 				['--check-tensors', ['--check-tensors']],
 				['--no-host', ['--no-host']],
 				['--repack', ['--no-repack']],
+				['--lazy-mode', ['--lazy-mode', 'on']],
+				['--cpu-moe', ['--cpu-moe']],
 			];
 			// unfitted, the model's training context could take far more memory than is left
 			for (const contextSize of [undefined, 0]) {
@@ -384,7 +389,6 @@ describe('process integration of shared weights', () => {
 			const m = { exports: {} };
 			process.dlopen(m, ${JSON.stringify(addonPath)});
 			const addon = m.exports;
-			const used = () => addon.deviceMemory().reduce((sum, d) => sum + d.total - d.free, 0) + process.memoryUsage().rss;
 			const load = async (args, weightsFrom) => { const e = new addon.Engine(); await e.load(args, weightsFrom); return e; };
 			(async () => { ${script} })().catch((err) => { console.log(JSON.stringify({ thrown: String(err) })); process.exitCode = 3; });
 		`;
@@ -429,12 +433,12 @@ describe('process integration of shared weights', () => {
 					sibling.request('chat_completions', ${JSON.stringify(body.replace('10000', '20'))}, () => {}).promise.then(resolve));
 			})();
 			await globalThis.generating;
-			const loaded = used();
-			for (let i = 0; i < 100 && loaded - used() < ${lfm2Size * 0.8}; i++) {
+			const loaded = addon.liveModels();
+			for (let i = 0; i < 100 && addon.liveModels() > 0; i++) {
 				globalThis.gc();
 				await new Promise((r) => setTimeout(r, 50));
 			}
-			console.log(JSON.stringify({ ok: true, freed: loaded - used() > ${lfm2Size * 0.8} }));
+			console.log(JSON.stringify({ ok: true, loaded, freed: addon.liveModels() === 0 }));
 		`,
 			['--expose-gc']
 		);
@@ -443,7 +447,7 @@ describe('process integration of shared weights', () => {
 			status: 0,
 		});
 		// before exit, whose hooks would free them anyway
-		expect(JSON.parse(child.last)).toEqual({ ok: true, freed: true });
+		expect(JSON.parse(child.last)).toEqual({ ok: true, loaded: 1, freed: true });
 	});
 
 	it('runs an owner and a sibling in a worker that is terminated mid-generation', () => {
@@ -475,19 +479,39 @@ describe('process integration of shared weights', () => {
 		expect(JSON.parse(child.last)).toEqual({ ok: true });
 	});
 
-	it('rejects a model set in the environment', () => {
+	it('accepts model settings from the environment, which the shared engine got too', () => {
 		// Jest gives tests a copy of process.env, which the addon doesn't see
 		const child = inChild(
 			`
 			const owner = await load(${JSON.stringify(ownerArgs)});
-			const error = await load(${JSON.stringify(siblingArgs)}, owner).then(() => null, (e) => e.message);
+			const loaded = await load(${JSON.stringify(siblingArgs)}, owner).then(
+				async (sibling) => { await sibling.close(); return null; },
+				(e) => e.message);
+			const error = await load([...${JSON.stringify(siblingArgs)}, '--override-kv', 'tokenizer.ggml.add_bos_token=bool:false'], owner)
+				.then(() => null, (e) => e.message);
 			await owner.close();
-			console.log(JSON.stringify({ error }));
+			console.log(JSON.stringify({ loaded, error }));
 		`,
 			[],
-			{ LLAMA_ARG_MODEL: models.lfm2 }
+			{ LLAMA_ARG_MODEL: models.lfm2, LLAMA_ARG_SPLIT_MODE: 'none' }
 		);
-		expect(JSON.parse(child.last).error).toMatch(/-m \(or another model source\)/);
+		const result = JSON.parse(child.last);
+		expect(result.loaded).toBeNull();
+		expect(result.error).toMatch(/--override-kv/);
+	});
+
+	it('cancels the load of an engine on shared weights', async () => {
+		const owner = new (native().Engine)();
+		await owner.load(ownerArgs);
+		try {
+			const engine = new (native().Engine)();
+			const loading = engine.load(siblingArgs, owner);
+			engine.cancelLoad();
+			await expect(loading).rejects.toMatchObject({ type: 'abort' });
+			await engine.close();
+		} finally {
+			await owner.close();
+		}
 	});
 
 	it('rejects a weightsFrom that is not an engine', async () => {
@@ -496,6 +520,11 @@ describe('process integration of shared weights', () => {
 		expect(() => engine.load(siblingArgs, {})).toThrow(
 			'weightsFrom must be an Engine'
 		);
+		const owner = new (native().Engine)();
+		expect(() => engine.load(siblingArgs, Object.create(owner))).toThrow(
+			'weightsFrom must be an Engine'
+		);
+		await owner.close();
 		await engine.close();
 	});
 });

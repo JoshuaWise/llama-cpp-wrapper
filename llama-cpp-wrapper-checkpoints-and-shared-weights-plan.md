@@ -380,7 +380,9 @@ Exit: a written note of the results in the main plan, and any change to this des
 
 Status: done (patch 0015).
 
-- A sibling needs a nonzero `-c`: unfitted, the model's training context could take far more memory than is left. `-c 0` also sets `--fit-ctx`'s value, which is checked only with a nonzero context size.
+- Model settings are compared with a parse of the environment and llama.cpp's config files alone, which the owner got too: only those the sibling sets otherwise are rejected.
+- Tests check when weights are freed with a count of loaded models, not device memory, which on a real GPU moves with other processes' use.
+- A sibling needs a nonzero `-c` (or `--kv-unified-per-slot`): unfitted, the model's training context could take far more memory than is left. `-c 0` also sets `--fit-ctx`'s value, which is checked only with a nonzero context size.
 - Failed and aborted loads let go of the weights at once; the model's shared owner is allocated before the context gives it up, so an allocation failure can't free a model in use.
 - An engine loaded with `--lora` or `--control-vector` can't be shared: both apply to a context, so a sibling would silently run without them.
 - On lavapipe, device memory is the process's own host memory, and its free memory counts what the allocator keeps after a free as used; the tests measure device memory in use plus RSS around each close.

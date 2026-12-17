@@ -49,13 +49,22 @@ struct request_state {
     std::thread thread;
 };
 
+// The number of loaded models, across environments.
+std::atomic<int> live_models{0};
+
 // A model the engines on it share: freed, with the backend reference taken for it, once the last of them closes.
 struct owned_model {
     llama_model * model = nullptr;
 
+    void own(llama_model * released) {
+        model = released;
+        live_models++;
+    }
+
     ~owned_model() {
         if (model != nullptr) {
             llama_model_free(model);
+            live_models--;
             backend_release();
         }
     }
@@ -167,7 +176,17 @@ std::variant<std::string, engine_error> engine_core::load(const std::vector<std:
     if (weights) {
         model = weights->model;
     }
-    if (!ctx->load_model(params, model.get())) {
+    bool loaded = false;
+    try {
+        loaded = ctx->load_model(params, model.get());
+    } catch (const std::exception &) {
+        // the engine lets go of the weights at once, as on any failed load
+        routes.reset();
+        ctx.reset();
+        model.reset();
+        throw;
+    }
+    if (!loaded) {
         routes.reset();
         ctx.reset();
         const bool shared = model != nullptr;
@@ -186,7 +205,7 @@ std::variant<std::string, engine_error> engine_core::load(const std::vector<std:
         // allocated before the context gives the model up, so that nothing can fail in between
         auto owned = std::make_shared<owned_model>();
         backend_acquire();
-        owned->model = ctx->release_model();
+        owned->own(ctx->release_model());
         model = std::shared_ptr<llama_model>(owned, owned->model);
     }
     routes->update_meta(*ctx);
@@ -542,10 +561,13 @@ class engine_wrap : public Napi::ObjectWrap<engine_wrap> {
         const engine_wrap * owner = nullptr;
         if (!info[1].IsUndefined()) {
             const auto * holder = env.GetInstanceData<env_holder>();
-            if (!info[1].IsObject() || !info[1].As<Napi::Object>().InstanceOf(holder->engine_class.Value())) {
+            // an object inheriting from an engine is an instance, but wraps none
+            void * wrapped = nullptr;
+            if (!info[1].IsObject() || !info[1].As<Napi::Object>().InstanceOf(holder->engine_class.Value()) ||
+                napi_unwrap(env, info[1], &wrapped) != napi_ok) {
                 throw Napi::TypeError::New(env, "load(args, weightsFrom): weightsFrom must be an Engine");
             }
-            owner = Unwrap(info[1].As<Napi::Object>());
+            owner = static_cast<const engine_wrap *>(wrapped);
         }
 
         auto deferred = Napi::Promise::Deferred::New(env);
@@ -832,4 +854,8 @@ void engine_init(Napi::Env env, Napi::Object exports) {
     Napi::Function engine_class = engine_wrap::define(env);
     holder->engine_class = Napi::Persistent(engine_class);
     exports.Set("Engine", engine_class);
+    // tests check with it when weights are freed
+    exports.Set("liveModels", Napi::Function::New(env, [](const Napi::CallbackInfo & info) {
+        return Napi::Number::New(info.Env(), live_models.load());
+    }, "liveModels"));
 }

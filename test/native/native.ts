@@ -15,6 +15,7 @@ export interface RawBinding {
 	readonly llamaCppBuild: string;
 	ping(): string[];
 	deviceMemory(): { name: string; free: number; total: number }[];
+	liveModels(): number;
 	Engine: new () => RawEngine;
 }
 

@@ -13,8 +13,8 @@ export interface EngineOptions {
 	// closed first; the weights are freed with the last engine that uses them. A utility engine may want
 	// `--cache-ram 0` (no prompt cache of its own) and `--no-warmup` (created faster).
 	readonly weightsFrom?: Engine;
-	// -c: context size in tokens, shared by all slots (0: the model's training context; required, nonzero, with
-	// weightsFrom)
+	// -c: context size in tokens, shared by all slots (0: the model's training context, except with weightsFrom, which
+	// needs a context size: this or --kv-unified-per-slot)
 	readonly contextSize?: number;
 	// -ctk / -ctv: KV cache data types, e.g. "q8_0"
 	readonly cacheTypeK?: string;
