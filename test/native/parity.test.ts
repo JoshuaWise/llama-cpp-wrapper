@@ -2,7 +2,14 @@ import { ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { ChatRequest, Engine, loadEngine, ToolCall, Usage } from '../../dist/index';
+import {
+	ChatMessage,
+	ChatRequest,
+	Engine,
+	loadEngine,
+	ToolCall,
+	Usage,
+} from '../../dist/index';
 import { models, platform, quiet } from './native';
 
 jest.setTimeout(900_000);
@@ -216,5 +223,82 @@ describe('parity with llama-server', () => {
 				)
 			).input_tokens
 		);
+	});
+});
+
+describe('parity with llama-server: named checkpoints', () => {
+	// a hybrid model with few automatic checkpoints, so that only the named one keeps the system message's state
+	const args = [
+		'-m',
+		models.lfm2,
+		'-c',
+		'8192',
+		'-np',
+		'1',
+		'-ngl',
+		'all',
+		'-ctxcp',
+		'2',
+		...quiet,
+	];
+	let server: { url: string; process: ChildProcess };
+	let engine: Engine;
+
+	beforeAll(async () => {
+		server = await startServer(args);
+		engine = await loadEngine({ args });
+	});
+
+	afterAll(async () => {
+		if (
+			server
+			&& server.process.exitCode === null
+			&& server.process.signalCode === null
+		) {
+			const exited = new Promise((resolve) => server.process.once('exit', resolve));
+			server.process.kill();
+			await exited;
+		}
+		await engine?.close();
+	});
+
+	it('reuses the same prefixes', async () => {
+		const system: ChatMessage = {
+			role: 'system',
+			content: `You are terse. ${'Answer in one word. '.repeat(40)}`,
+		};
+		const requests: ChatRequest[] = [];
+		const messages: ChatMessage[] = [system];
+		for (let turn = 0; turn < 10; turn++) {
+			messages.push({ role: 'user', content: `What is ${turn} plus ${turn}?` });
+			requests.push({
+				messages: [...messages],
+				max_tokens: 4,
+				temperature: 0,
+				id_slot: 0,
+				checkpoints: [{ after_message: 0, name: 'system' }],
+			});
+			messages.push({ role: 'assistant', content: 'Even.' });
+		}
+		requests.push({
+			messages: [system, { role: 'user', content: 'Summary: sums. Next?' }],
+			max_tokens: 4,
+			temperature: 0,
+			id_slot: 0,
+		});
+		const expected: (number | undefined)[] = [];
+		const actual: (number | undefined)[] = [];
+		for (const request of requests) {
+			const response = await post<{ timings?: { cache_n?: number } }>(
+				server.url,
+				'/v1/chat/completions',
+				{ ...request, stream: false }
+			);
+			expected.push(response.timings?.cache_n);
+			actual.push((await engine.chat(request)).timings?.cache_n);
+		}
+		// the compaction reuses the system message
+		expect(expected[expected.length - 1]).toBeGreaterThan(100);
+		expect(actual).toEqual(expected);
 	});
 });

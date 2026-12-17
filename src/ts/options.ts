@@ -34,6 +34,8 @@ export interface EngineOptions {
 	// --ctx-checkpoints, --checkpoint-min-step: context checkpoints for prefix reuse on hybrid and SWA models
 	readonly contextCheckpoints?: number;
 	readonly checkpointMinStep?: number;
+	// --ctx-checkpoints-named: how many checkpoint names a slot holds (see ChatRequest.checkpoints)
+	readonly namedCheckpoints?: number;
 	// --reasoning-budget, --reasoning-budget-message: default thinking budget in tokens, and the message injected
 	// before the end-of-thinking tag when it runs out
 	readonly reasoningBudget?: number;
@@ -73,6 +75,7 @@ export function engineArgs(options: EngineOptions): string[] {
 		flag('--override-kv', options.overrideKv.map(csvField).join(','));
 	flag('--ctx-checkpoints', options.contextCheckpoints);
 	flag('--checkpoint-min-step', options.checkpointMinStep);
+	flag('--ctx-checkpoints-named', options.namedCheckpoints);
 	flag('--reasoning-budget', options.reasoningBudget);
 	flag('--reasoning-budget-message', options.reasoningBudgetMessage);
 	if (options.chatTemplateKwargs)

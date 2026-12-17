@@ -25,6 +25,24 @@ const MODELS = [
 		sha256: '8e3ebc1c608dc8683adf8c3b3e6a40e2f4eab22aa33b908bff2ac03a1c16d796',
 	},
 	{
+		repo: 'ggml-org/gemma-3-270m-it-GGUF',
+		revision: 'e7647be17ae1108f2f605ed061ca0608b171afff',
+		file: 'gemma-3-270m-it-Q8_0.gguf',
+		sha256: '0ef57d2c838458a1952664260dcba38e5bdda37494f3af732f06e4add24068e3',
+	},
+	{
+		repo: 'LiquidAI/LFM2-VL-450M-GGUF',
+		revision: '7cf9679aa137039135e342aa77014f7b5f2bef73',
+		file: 'LFM2-VL-450M-Q4_0.gguf',
+		sha256: '1fbf4797e8669cdeabd97fa1d31ab046907cb1fc78b1c3d4bda1ba879574e5d7',
+	},
+	{
+		repo: 'LiquidAI/LFM2-VL-450M-GGUF',
+		revision: '7cf9679aa137039135e342aa77014f7b5f2bef73',
+		file: 'mmproj-LFM2-VL-450M-Q8_0.gguf',
+		sha256: 'a6a813fae4ba3f90852a990fdd4786a017dba0e80e599a366853ba539ee2b5ef',
+	},
+	{
 		repo: 'CompendiumLabs/bge-small-en-v1.5-gguf',
 		revision: 'd32f8c040ea3b516330eeb75b72bcc2d3a780ab7',
 		file: 'bge-small-en-v1.5-q8_0.gguf',

@@ -1,0 +1,995 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index c96beca..b0d1aeb 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1749,6 +1749,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.n_ctx_checkpoints = value;
+         }
+     ).set_env("LLAMA_ARG_CTX_CHECKPOINTS").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
++    add_opt(common_arg(
++        {"--ctx-checkpoints-named"}, "N",
++        string_format("max number of checkpoint names per slot, set by the \"checkpoints\" field of chat requests; "
++            "named checkpoints are not counted by --ctx-checkpoints (default: %d)", params.n_ctx_checkpoints_named),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("ctx-checkpoints-named must be non-negative");
++            }
++            params.n_ctx_checkpoints_named = value;
++        }
++    ).set_env("LLAMA_ARG_CTX_CHECKPOINTS_NAMED").set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
+         {"-cms", "--checkpoint-min-step"}, "N",
+         string_format("minimum spacing between context checkpoints in tokens (default: %d, 0 = no minimum)", params.checkpoint_min_step),
+diff --git a/common/common.h b/common/common.h
+index 5acfa66..4615f3a 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -668,6 +668,7 @@ struct common_params {
+     bool    cache_prompt        = true;  // whether to enable prompt caching
+     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
+     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
++    int32_t n_ctx_checkpoints_named = 8; // max number of checkpoint names per slot, chosen by requests
+     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
+     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 70af684..942fd39 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include <algorithm>
+ #include <cerrno>
++#include <cinttypes>
+ #include <cmath>
+ #include <cstdlib>
+ #include <filesystem>
+@@ -21,6 +22,8 @@
+ #include <sstream>
+ #include <fstream>
+ #include <limits>
++#include <map>
++#include <set>
+ #include <cstring>
+ #include <type_traits>
+ #include <atomic>
+@@ -1127,14 +1130,13 @@ server_tokens process_mtmd_prompt(
+     return result;
+ }
+ 
+-server_tokens tokenize_chat_prompt(
++// tokenize_chat_prompt(), with the media files already loaded
++static server_tokens tokenize_chat_prompt_loaded(
+         const llama_vocab * vocab,
+         mtmd_context * mctx,
+         const common_chat_session & session,
+-        const std::vector<raw_buffer> & files,
+-        bool chat_input_special,
+-        const mtmd_helper_init_opt & init_opt,
+-        bool is_placeholder) {
++        const std::vector<const mtmd_bitmap *> & bitmaps,
++        bool chat_input_special) {
+     // with chat_input_special, the whole prompt is one template part
+     const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt();
+ 
+@@ -1181,22 +1183,17 @@ server_tokens tokenize_chat_prompt(
+     }
+ 
+     const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
+-    if (n_media != files.size()) {
+-        throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
++    if (n_media != bitmaps.size()) {
++        throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, bitmaps.size()));
+     }
+ 
+-    // these will be freed upon going out of scope
+-    mtmd::bitmaps bitmaps;
+-    std::vector<mtmd_helper::video_ptr> videos;
+-    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
+-
+     std::vector<mtmd_input_text> texts(segs.size());
+     std::vector<mtmd_input_part> parts(segs.size());
+     std::vector<const mtmd_input_part *> parts_ptr(segs.size());
+     size_t i_bm = 0;
+     for (size_t i = 0; i < segs.size(); i++) {
+         if (segs[i].is_media) {
+-            parts[i] = { nullptr, bitmaps.entries[i_bm++].ptr.get() };
++            parts[i] = { nullptr, bitmaps[i_bm++] };
+         } else {
+             texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ false, /* parse_special */ !segs[i].is_input };
+             parts[i] = { &texts[i], nullptr };
+@@ -1211,6 +1208,127 @@ server_tokens tokenize_chat_prompt(
+     return server_tokens(chunks, true);
+ }
+ 
++server_tokens tokenize_chat_prompt(
++        const llama_vocab * vocab,
++        mtmd_context * mctx,
++        const common_chat_session & session,
++        const std::vector<raw_buffer> & files,
++        bool chat_input_special,
++        const mtmd_helper_init_opt & init_opt,
++        bool is_placeholder) {
++    if (mctx == nullptr) {
++        return tokenize_chat_prompt_loaded(vocab, mctx, session, {}, chat_input_special);
++    }
++    // these will be freed upon going out of scope
++    mtmd::bitmaps bitmaps;
++    std::vector<mtmd_helper::video_ptr> videos;
++    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
++    return tokenize_chat_prompt_loaded(vocab, mctx, session, bitmaps.c_ptr(), chat_input_special);
++}
++
++std::vector<std::pair<int32_t, std::vector<std::string>>> server_checkpoint_positions(
++        const llama_vocab * vocab,
++        mtmd_context * mctx,
++        const common_chat_session & session,
++        const server_tokens & prompt,
++        const std::vector<server_checkpoint_probe> & probes,
++        const std::vector<raw_buffer> & files,
++        bool chat_input_special,
++        const mtmd_helper_init_opt & init_opt) {
++    // the tokens of a prompt, with LLAMA_TOKEN_NULL for media
++    const auto flat = [](const server_tokens & t) {
++        llama_tokens res(t.size());
++        for (size_t i = 0; i < t.size(); i++) {
++            res[i] = t[i];
++        }
++        return res;
++    };
++    const llama_tokens tokens = flat(prompt);
++
++    // with the whole prompt tokenized as one text, a render only needs tokenizing from the last special token before
++    // it departs from the prompt's text, which the prompt's tokens spell out; that is where its tokens can start to differ
++    // (an imprecise position only makes the checkpoint less useful: reuse always compares the tokens themselves)
++    const bool by_text = files.empty() && chat_input_special;
++    std::string text;
++    std::vector<size_t> offsets; // the start of each token in the text, as far as the tokens spell it out
++    size_t first = 0;            // tokens before the text (BOS)
++    if (by_text) {
++        text = session.prompt().str();
++        if (!tokens.empty() && llama_vocab_get_add_bos(vocab) && tokens[0] == llama_vocab_bos(vocab)) {
++            first = 1;
++        }
++        size_t pos = 0;
++        for (size_t i = first; i < tokens.size(); i++) {
++            const std::string piece = common_token_to_piece(vocab, tokens[i], /* special */ true);
++            if (text.compare(pos, piece.size(), piece) != 0) {
++                break;
++            }
++            offsets.push_back(pos);
++            pos += piece.size();
++        }
++    }
++
++    // otherwise each render is tokenized whole, with the media of its messages (loaded once, for all of them)
++    mtmd::bitmaps bitmaps;
++    std::vector<mtmd_helper::video_ptr> videos;
++    if (!by_text && mctx != nullptr) {
++        size_t n_files = 0;
++        for (const auto & probe : probes) {
++            n_files = std::max(n_files, std::min(probe.n_files, files.size()));
++        }
++        const std::vector<raw_buffer> used(files.begin(), files.begin() + n_files);
++        load_mtmd_bitmaps(mctx, used, init_opt, /* is_placeholder */ true, bitmaps, videos);
++    }
++
++    std::map<int32_t, std::vector<std::string>> by_pos;
++    for (const auto & probe : probes) {
++        // at least one token must remain to be evaluated after the checkpoint
++        const size_t n_max = tokens.empty() ? 0 : tokens.size() - 1;
++        size_t start = 0;
++        llama_tokens other;
++        if (by_text) {
++            const std::string render_text = probe.render.prompt().str();
++            const size_t n_common = std::mismatch(text.begin(), text.begin() + std::min(text.size(), render_text.size()), render_text.begin()).first - text.begin();
++            // the last token that starts before the texts differ, then back to a special token
++            size_t i = std::upper_bound(offsets.begin(), offsets.end(), n_common) - offsets.begin();
++            while (i > 0 && !llama_vocab_is_control(vocab, tokens[first + i - 1])) {
++                i--;
++            }
++            if (i > 0) {
++                i--;
++                start = first + i;
++                other = common_tokenize(vocab, render_text.substr(offsets[i]), /* add_special */ false, /* parse_special */ true);
++            } else {
++                other = common_tokenize(vocab, render_text, /* add_special */ true, /* parse_special */ true);
++            }
++        } else {
++            std::vector<const mtmd_bitmap *> used = bitmaps.c_ptr();
++            used.resize(std::min(used.size(), probe.n_files));
++            try {
++                other = flat(tokenize_chat_prompt_loaded(vocab, mctx, probe.render, used, chat_input_special));
++            } catch (const std::exception & e) {
++                // e.g. a template that keeps the media of the last user message only
++                SRV_WRN("checkpoint '%s' is skipped, its probe cannot be tokenized: %s\n", probe.names.front().c_str(), e.what());
++                continue;
++            }
++        }
++        size_t n = start;
++        while (n < n_max && n - start < other.size() && tokens[n] == other[n - start]) {
++            n++;
++        }
++
++        // a checkpoint cannot be inside or right after a media chunk, it goes to the start of the chunk
++        while (n > 0 && tokens[n - 1] == LLAMA_TOKEN_NULL) {
++            n--;
++        }
++
++        auto & names = by_pos[(int32_t) n];
++        names.insert(names.end(), probe.names.begin(), probe.names.end());
++    }
++
++    return { by_pos.begin(), by_pos.end() };
++}
++
+ /**
+  * tokenize a single input "prompt" object
+  * use tokenize_input_prompts() if the input could be an array.
+@@ -1514,6 +1632,34 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
+     return process_mtmd_prompt(mctx, prompt, files, init_opt);
+ }
+ 
++// sets how the prompt ends: with the generation prompt, or continuing the last message (a trailing assistant message is
++// continued by default)
++static void set_chat_continuation(
++    common_chat_templates_inputs & inputs,
++    const server_chat_params & opt,
++    bool add_generation_prompt,
++    common_chat_continuation continue_final_message) {
++    inputs.add_generation_prompt  = add_generation_prompt;
++    inputs.continue_final_message = continue_final_message;
++    if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_NONE && opt.prefill_assistant
++        && !inputs.messages.empty() && inputs.messages.back().role == "assistant") {
++        if (inputs.messages.size() >= 2 && inputs.messages[inputs.messages.size() - 2].role == "assistant") {
++            throw std::invalid_argument("Cannot have 2 or more assistant messages at the end of the list.");
++        }
++        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
++        inputs.add_generation_prompt  = false;
++    }
++    if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && inputs.add_generation_prompt) {
++        throw std::invalid_argument("Cannot set both add_generation_prompt and continue_final_message to true.");
++    }
++    if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE
++        && !inputs.messages.empty()
++        && inputs.messages.back().role == "assistant"
++        && !inputs.messages.back().tool_calls.empty()) {
++        throw std::invalid_argument("Cannot continue an assistant message that contains tool calls.");
++    }
++}
++
+ // used by /chat/completions endpoint
+ json oaicompat_chat_params_parse(
+     const llama_vocab * vocab,
+@@ -1521,7 +1667,8 @@ json oaicompat_chat_params_parse(
+     const server_chat_params & opt,
+     std::vector<raw_buffer> & out_files,
+     common_chat_session & out_session,
+-    bool allow_media_marker_parts)
++    bool allow_media_marker_parts,
++    std::vector<server_checkpoint_probe> * out_probes)
+ {
+     json llama_params;
+ 
+@@ -1593,7 +1740,10 @@ json oaicompat_chat_params_parse(
+     }
+     // new marker for each request, so the user cannot type it in the message text
+     const std::string media_marker = get_media_marker(false);
++    // the number of media files before each message
++    std::vector<size_t> files_before;
+     for (auto & msg : messages) {
++        files_before.push_back(out_files.size());
+         std::string role = json_value(msg, "role", std::string());
+         if (role != "assistant" && !msg.contains("content")) {
+             throw std::invalid_argument("All non-assistant messages must contain 'content'");
+@@ -1628,27 +1778,11 @@ json oaicompat_chat_params_parse(
+     inputs.grammar                = grammar;
+     inputs.use_jinja              = opt.use_jinja;
+     inputs.parallel_tool_calls    = json_value(body, "parallel_tool_calls", caps.at("supports_parallel_tool_calls").get<bool>());
+-    inputs.add_generation_prompt  = json_value(body, "add_generation_prompt", true);
+-    inputs.continue_final_message = body.contains("continue_final_message") ?
+-        common_chat_continuation_parse(body.at("continue_final_message")) :
+-        COMMON_CHAT_CONTINUATION_NONE;
+-    if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_NONE && opt.prefill_assistant
+-        && !inputs.messages.empty() && inputs.messages.back().role == "assistant") {
+-        if (inputs.messages.size() >= 2 && inputs.messages[inputs.messages.size() - 2].role == "assistant") {
+-            throw std::invalid_argument("Cannot have 2 or more assistant messages at the end of the list.");
+-        }
+-        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
+-        inputs.add_generation_prompt  = false;
+-    }
+-    if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && inputs.add_generation_prompt) {
+-        throw std::invalid_argument("Cannot set both add_generation_prompt and continue_final_message to true.");
+-    }
+-    if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE
+-        && !inputs.messages.empty()
+-        && inputs.messages.back().role == "assistant"
+-        && !inputs.messages.back().tool_calls.empty()) {
+-        throw std::invalid_argument("Cannot continue an assistant message that contains tool calls.");
+-    }
++    set_chat_continuation(inputs, opt,
++        json_value(body, "add_generation_prompt", true),
++        body.contains("continue_final_message") ?
++            common_chat_continuation_parse(body.at("continue_final_message")) :
++            COMMON_CHAT_CONTINUATION_NONE);
+     inputs.reasoning_format = opt.reasoning_format;
+     if (body.contains("reasoning_format")) {
+         inputs.reasoning_format = common_reasoning_format_from_name(body.at("reasoning_format").get<std::string>());
+@@ -1710,6 +1844,77 @@ json oaicompat_chat_params_parse(
+     session_params.media_marker = media_marker;
+     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
+ 
++    if (out_probes != nullptr && body.contains("checkpoints")) {
++        const json & checkpoints = body.at("checkpoints");
++        if (!checkpoints.is_array()) {
++            throw std::invalid_argument("'checkpoints' must be an array");
++        }
++        std::map<size_t, std::vector<std::string>> names_by_message;
++        std::set<std::string> names;
++        for (const auto & checkpoint : checkpoints) {
++            if (!checkpoint.is_object() || !checkpoint.contains("after_message") || !checkpoint.at("after_message").is_number_integer() ||
++                    !checkpoint.contains("name") || !checkpoint.at("name").is_string()) {
++                throw std::invalid_argument("each checkpoint must be an object with an integer 'after_message' and a string 'name'");
++            }
++            const int64_t index = checkpoint.at("after_message").get<int64_t>();
++            const std::string name = checkpoint.at("name").get<std::string>();
++            if (index < 0 || index >= (int64_t) inputs.messages.size()) {
++                throw std::invalid_argument(string_format("checkpoint '%s': after_message %" PRId64 " is out of range (%zu messages)", name.c_str(), index, inputs.messages.size()));
++            }
++            if (name.empty()) {
++                throw std::invalid_argument("a checkpoint name must not be empty");
++            }
++            if (!names.insert(name).second) {
++                throw std::invalid_argument(string_format("checkpoint name '%s' is used more than once", name.c_str()));
++            }
++            names_by_message[(size_t) index].push_back(name);
++        }
++        if (names.size() > (size_t) opt.n_ctx_checkpoints_named) {
++            throw std::invalid_argument(string_format("the request names %zu checkpoints, more than the limit of %d (--ctx-checkpoints-named)",
++                    names.size(), opt.n_ctx_checkpoints_named));
++        }
++
++        for (auto & [index, msg_names] : names_by_message) {
++            server_checkpoint_probe probe;
++            probe.names   = std::move(msg_names);
++            probe.n_files = index + 1 < files_before.size() ? files_before[index + 1] : out_files.size();
++
++            // the messages up to it, followed by a message of the role of the request's next one (an assistant message
++            // after the last), rendered as a request of those messages: the template decides how a message renders once
++            // others follow, e.g. whether its reasoning is kept, or whether a system message joins the next one
++            common_chat_templates_inputs probe_inputs = inputs;
++            probe_inputs.messages.resize(index + 1);
++            common_chat_msg next;
++            next.role = "assistant";
++            if (index + 1 < inputs.messages.size()) {
++                const auto & actual = inputs.messages[index + 1];
++                next.role         = actual.role;
++                next.tool_name    = actual.tool_name;
++                next.tool_call_id = actual.tool_call_id;
++            }
++            next.content = "\x01";
++            probe_inputs.messages.push_back(next);
++            try {
++                set_chat_continuation(probe_inputs, opt, true, COMMON_CHAT_CONTINUATION_NONE);
++                probe.render = common_chat_session(opt.tmpls.get(), vocab, probe_inputs, session_params);
++            } catch (const std::exception & e) {
++                // some templates reject the message there (e.g. an assistant message they cannot continue), and the
++                // messages alone still render a prefix of the prompt
++                SRV_DBG("checkpoint after message %zu: a %s message after it is rejected: %s\n", index, next.role.c_str(), e.what());
++                probe_inputs.messages.pop_back();
++                try {
++                    set_chat_continuation(probe_inputs, opt, false, COMMON_CHAT_CONTINUATION_NONE);
++                    probe.render = common_chat_session(opt.tmpls.get(), vocab, probe_inputs, session_params);
++                } catch (const std::exception & e) {
++                    SRV_WRN("checkpoint after message %zu is skipped, the messages up to it are rejected: %s\n", index, e.what());
++                    continue;
++                }
++            }
++
++            out_probes->push_back(std::move(probe));
++        }
++    }
++
+     llama_params["prompt"] = out_session.prompt().str();
+ 
+     // Reasoning budget: pass parameters through to sampling layer
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index d3b61dc..e43a34e 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -391,19 +391,43 @@ struct server_chat_params {
+     bool media_allow_private_urls = false;
+     bool force_pure_content = false;
+     std::string json_schema;
++    int n_ctx_checkpoints_named = 0;
+ };
+ 
+ // used by /completions endpoint
+ json oaicompat_completion_params_parse(const json & body);
+ 
++// the render that places the checkpoints a chat request names at the end of one of its messages: the messages up to
++// it, followed by a message of the role of the request's next one (or else none), rendered as a request of them would be
++// the checkpoint goes at the longest common token prefix of the request's prompt and the render
++struct server_checkpoint_probe {
++    std::vector<std::string> names;
++    common_chat_session      render;
++    size_t                   n_files = 0; // the media files of the messages up to it
++};
++
+ // used by /chat/completions endpoint
++// out_probes: if set, the "checkpoints" field of the request is validated and its probes rendered, else it is ignored
+ json oaicompat_chat_params_parse(
+     const llama_vocab * vocab,
+     json & body, /* openai api json semantics */
+     const server_chat_params & opt,
+     std::vector<raw_buffer> & out_files,
+     common_chat_session & out_session,
+-    bool allow_media_marker_parts = false); // only for messages built by the server, never from the request
++    bool allow_media_marker_parts = false, // only for messages built by the server, never from the request
++    std::vector<server_checkpoint_probe> * out_probes = nullptr);
++
++// the prompt positions of the checkpoints a chat request names, from the tokens of its prompt and its probes,
++// as (n_tokens, names) pairs at distinct positions in ascending order
++std::vector<std::pair<int32_t, std::vector<std::string>>> server_checkpoint_positions(
++    const llama_vocab * vocab,
++    mtmd_context * mctx,
++    const common_chat_session & session,
++    const server_tokens & prompt,
++    const std::vector<server_checkpoint_probe> & probes,
++    const std::vector<raw_buffer> & files,
++    bool chat_input_special,
++    const mtmd_helper_init_opt & init_opt);
+ 
+ // used by /embeddings endpoint, content has the same format as a chat message content array
+ server_tokens tokenize_oai_content_array(
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index cbd9cec..1a3a3a1 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -33,6 +33,7 @@
+ #include <memory>
+ #include <filesystem>
+ #include <random>
++#include <set>
+ #include <utility>
+ #include <fstream>
+ 
+@@ -843,11 +844,20 @@ struct server_slot {
+     json to_json(bool only_metrics = false) const {
+         json res;
+ 
++        json checkpoints = json::array();
++        for (const auto & ckpt : prompt.checkpoints) {
++            checkpoints.push_back({
++                {"n_tokens", ckpt->n_tokens},
++                {"names",    prompt.names_of(*ckpt)},
++            });
++        }
++
+         res = {
+             {"id",            id},
+             {"n_ctx",         n_ctx},
+             {"speculative",   can_speculate()},
+             {"is_processing", is_processing()},
++            {"checkpoints",   checkpoints},
+         };
+ 
+         const auto & ptask = task ? task : task_prev;
+@@ -1798,7 +1808,8 @@ private:
+                 /* media_path            */ params_base.media_path,
+                 /* media_allow_private   */ params_base.media_allow_private_urls,
+                 /* force_pure_content    */ params_base.force_pure_content_parser,
+-                /* json_schema           */ params_base.sampling.json_schema
++                /* json_schema           */ params_base.sampling.json_schema,
++                /* n_ctx_checkpoints_named */ params_base.n_ctx_checkpoints_named,
+             };
+ 
+             {
+@@ -2038,6 +2049,35 @@ private:
+             return false;
+         }
+ 
++        // the children only share the parent's prompt, the parent creates its checkpoints
++        if (task.is_child()) {
++            task.params.named_checkpoints.clear();
++        }
++
++        // a name belongs to the slot until it is invalidated, so the names the request keeps count toward the limit
++        // (a checkpoint past the common prefix is invalidated, those within it are kept but for some of a sliding window)
++        if (!task.params.named_checkpoints.empty()) {
++            const size_t n_prefix = task.params.cache_prompt ? slot.prompt.tokens.get_common_prefix(task.tokens) : 0;
++            std::set<std::string> names;
++            for (const auto & [name, ckpt] : slot.prompt.names) {
++                if ((size_t) ckpt->n_tokens <= n_prefix) {
++                    names.insert(name);
++                }
++            }
++            for (const auto & named : task.params.named_checkpoints) {
++                names.insert(named.names.begin(), named.names.end());
++            }
++            if (names.size() > (size_t) params_base.n_ctx_checkpoints_named) {
++                send_error(task, string_format("the slot would hold %zu checkpoint names, more than the limit of %d (--ctx-checkpoints-named)",
++                        names.size(), params_base.n_ctx_checkpoints_named), ERROR_TYPE_INVALID_REQUEST);
++                return false;
++            }
++            // without checkpoints any prefix can be reused
++            if (!need_checkpoints()) {
++                task.params.named_checkpoints.clear();
++            }
++        }
++
+         SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
+ 
+         if (task.type == SERVER_TASK_TYPE_TTS) {
+@@ -2740,10 +2780,12 @@ private:
+     }
+ 
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
+-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
++    // names: the names to give the checkpoint, empty for an automatic one
++    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max,
++                           const std::vector<std::string> & names = {}) {
+         const int id_task = slot.task->id;
+ 
+-        // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
++        // the checkpoints of the current task, of the last min-step tokens, the named ones and the oldest one are kept
+         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
+         {
+             const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+@@ -2756,6 +2798,7 @@ private:
+                 const bool keep =
+                     cur.id_task == id_task ||
+                     it == slot.prompt.checkpoints.begin() ||
++                    slot.prompt.is_named(cur) ||
+                     cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
+                     cur.n_tokens + params_base.checkpoint_min_step <= next;
+ 
+@@ -2763,7 +2806,7 @@ private:
+                     SLT_TRC(slot, "erasing context checkpoint too close to a later one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                             cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+ 
+-                    it = slot.prompt.checkpoints.erase(it);
++                    it = slot.prompt.erase_checkpoint(it);
+                     continue;
+                 }
+ 
+@@ -2771,29 +2814,41 @@ private:
+             }
+         }
+ 
+-        while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+-            // make room for the new checkpoint, if needed
+-            const auto & cur = *slot.prompt.checkpoints.front();
+-
+-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+-
+-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+-        }
+-
+-        // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
++        // replace an existing checkpoint at the same n_tokens instead of appending a duplicate, the names move over
++        std::vector<std::string> names_new = names;
+         {
+             const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
+                 if ((*it)->n_tokens == n_tokens_new) {
+                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
+-                    it = slot.prompt.checkpoints.erase(it);
++                    for (auto & name : slot.prompt.names_of(**it)) {
++                        if (std::find(names_new.begin(), names_new.end(), name) == names_new.end()) {
++                            names_new.push_back(std::move(name));
++                        }
++                    }
++                    it = slot.prompt.erase_checkpoint(it);
+                 } else {
+                     ++it;
+                 }
+             }
+         }
+ 
++        // make room for a new automatic checkpoint, if needed: --ctx-checkpoints counts the unnamed ones only
++        if (names_new.empty()) {
++            const auto is_unnamed = [&](const auto & ckpt) { return !slot.prompt.is_named(*ckpt); };
++            auto n_unnamed = std::count_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(), is_unnamed);
++            while (n_unnamed > 0 && n_unnamed >= params_base.n_ctx_checkpoints) {
++                const auto it = std::find_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(), is_unnamed);
++                const auto & cur = **it;
++
++                SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
++                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
++
++                slot.prompt.erase_checkpoint(it);
++                n_unnamed--;
++            }
++        }
++
+         auto ckpt = std::make_shared<common_prompt_checkpoint>();
+         auto & cur = *ckpt;
+ 
+@@ -2809,12 +2864,58 @@ private:
+         // stash the draft's speculative state with the checkpoint
+         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+ 
+-        slot.prompt.checkpoints.push_back(std::move(ckpt));
++        // a name moves from the checkpoint that held it before
++        for (const auto & name : names_new) {
++            slot.prompt.names[name] = ckpt;
++        }
++
++        // the list stays ordered by n_tokens, server_prompt::get_reuse() searches it from the newest
++        const auto it_next = std::find_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
++                [&](const auto & other) { return other->n_tokens > cur.n_tokens; });
++        slot.prompt.checkpoints.insert(it_next, std::move(ckpt));
+ 
+         SLT_TRC(slot,
+-                "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
++                "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, names = %zu)\n",
+                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
+-                cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
++                cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024, names_new.size());
++    }
++
++    // names that cannot go to their new position are dropped, rather than left at an old one
++    void drop_names(server_slot & slot, const task_params::named_checkpoint & named) {
++        for (const auto & name : named.names) {
++            slot.prompt.names.erase(name);
++        }
++    }
++
++    // gives the names of a named checkpoint position to the checkpoint at that position, creating it if there is none
++    // the names are dropped when there is nothing to save yet
++    void create_named_checkpoint(server_slot & slot, const task_params::named_checkpoint & named, const int64_t n_tokens_cur) {
++        const int64_t n_tokens = slot.prompt.n_tokens() - n_tokens_cur;
++        GGML_ASSERT(n_tokens == named.n_tokens);
++
++        if (const auto ckpt = slot.prompt.find_checkpoint(n_tokens)) {
++            for (const auto & name : named.names) {
++                slot.prompt.names[name] = ckpt;
++            }
++            return;
++        }
++
++        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
++        const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
++        if (pos_min < 0) {
++            SLT_WRN(slot, "skipping named context checkpoint at n_tokens = %" PRId64 ": nothing to save\n", n_tokens);
++            drop_names(slot, named);
++            return;
++        }
++
++        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, named.names);
++    }
++
++    // whether the memory can be rolled back only to a context checkpoint
++    bool need_checkpoints() const {
++        return ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++               ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
++               n_swa > 0;
+     }
+ 
+     // checkpoints are appended to the slot save file, after the llama state payload
+@@ -2947,6 +3048,7 @@ private:
+             }
+         }
+         slot.prompt.checkpoints.assign(checkpoints.begin(), checkpoints.end());
++        slot.prompt.names.clear(); // slot files do not store names
+         SLT_INF(slot, "restored %zu context checkpoint(s) from '%s'\n", slot.prompt.checkpoints.size(), filepath.c_str());
+         return n_read;
+     }
+@@ -4320,7 +4422,7 @@ private:
+                                     const auto & cur = **it;
+                                     if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
+                                         SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
+-                                        it = slot.prompt.checkpoints.erase(it);
++                                        it = slot.prompt.erase_checkpoint(it);
+                                     } else {
+                                         ++it;
+                                     }
+@@ -4335,6 +4437,19 @@ private:
+                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
+                         }
+ 
++                        // named positions that have a checkpoint get its names now, those inside the reused prefix
++                        // without one cannot get one
++                        for (const auto & named : slot.task->params.named_checkpoints) {
++                            if (const auto ckpt = slot.prompt.find_checkpoint(named.n_tokens)) {
++                                for (const auto & name : named.names) {
++                                    slot.prompt.names[name] = ckpt;
++                                }
++                            } else if (named.n_tokens < n_past) {
++                                SLT_WRN(slot, "skipping named context checkpoint at n_tokens = %d: the position is cached, but has no checkpoint\n", named.n_tokens);
++                                drop_names(slot, named);
++                            }
++                        }
++
+                         slot.stats.n_prompt_cached    = n_past;
+                         slot.stats.n_prompt_processed = 0;
+ 
+@@ -4440,6 +4555,13 @@ private:
+                             break;
+                         }
+ 
++                        // a named checkpoint position at the start of a media chunk
++                        for (const auto & named : slot.task->params.named_checkpoints) {
++                            if (named.n_tokens == cur_token_idx) {
++                                create_named_checkpoint(slot, named, 0);
++                            }
++                        }
++
+                         // process the mtmd chunk
+                         // note: it submits its own decode, potentially be async
+                         //       so the timing is queued and flushed on the next sync
+@@ -4476,6 +4598,16 @@ private:
+                     const auto & spans = slot.task->params.message_spans;
+                     const auto last_user_pos = spans.last_user_message_pos();
+ 
++                    // the named checkpoint position at n_tokens, if any
++                    const auto find_named = [&](int64_t n_tokens) -> const task_params::named_checkpoint * {
++                        for (const auto & named : slot.task->params.named_checkpoints) {
++                            if (named.n_tokens == n_tokens) {
++                                return &named;
++                            }
++                        }
++                        return nullptr;
++                    };
++
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+ 
+                     // add prompt tokens for processing in the current batch
+@@ -4515,6 +4647,11 @@ private:
+                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
++                        // break at named checkpoint positions without a checkpoint, the next batch starts with one
++                        if (find_named(slot.prompt.n_tokens()) && !slot.prompt.find_checkpoint(slot.prompt.n_tokens())) {
++                            break;
++                        }
++
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+@@ -4604,7 +4741,9 @@ private:
+ 
+                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
+                     //       yet processed and therefore it is not part of the checkpoint.
+-                    if (do_checkpoint) {
++                    if (const auto * named = has_mtmd ? nullptr : find_named(n_tokens_start)) {
++                        create_named_checkpoint(slot, *named, n_tokens_cur);
++                    } else if (do_checkpoint) {
+                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                     }
+                 }
+@@ -5386,7 +5525,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             const json & data,
+             const std::vector<raw_buffer> & files,
+             task_response_type res_type,
+-            const common_chat_session & chat_session) {
++            const common_chat_session & chat_session,
++            std::vector<server_checkpoint_probe> checkpoint_probes) {
+     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
+ 
+     auto res = create_response();
+@@ -5456,6 +5596,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+ 
+             task.apply_chat_session(chat_session);
+ 
++            if (!checkpoint_probes.empty()) {
++                const auto positions = server_checkpoint_positions(ctx_server.vocab, ctx_server.mctx, chat_session, task.tokens,
++                                                                   checkpoint_probes, files, params.chat_input_special, ctx_server.init_opt);
++                for (const auto & [n_tokens, names] : positions) {
++                    task.params.named_checkpoints.push_back({ n_tokens, names });
++                }
++                // a non-streamed request waits here until it is done, the renders are not needed for that
++                checkpoint_probes = {};
++            }
++
+             task.id_slot = json_value(data, "id_slot", -1);
+             sse_ping_interval = task.params.sse_ping_interval;
+ 
+@@ -6109,19 +6259,23 @@ void server_routes::init_routes() {
+         std::vector<raw_buffer> files;
+         json body = json::parse(req.body);
+         common_chat_session session;
++        std::vector<server_checkpoint_probe> checkpoint_probes;
+         json body_parsed = oaicompat_chat_params_parse(
+             ctx_server.vocab,
+             body,
+             meta->chat_params,
+             files,
+-            session);
++            session,
++            false,
++            &checkpoint_probes);
+         return handle_completions_impl(
+             req,
+             SERVER_TASK_TYPE_COMPLETION,
+             body_parsed,
+             files,
+             TASK_RESPONSE_TYPE_OAI_CHAT,
+-            session);
++            session,
++            std::move(checkpoint_probes));
+     };
+ 
+     this->post_chat_completions_tok = [this](const server_http_req & req) {
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+index 0cef9f4..bf90707 100644
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -158,7 +158,8 @@ private:
+             const json & data,
+             const std::vector<raw_buffer> & files,
+             task_response_type res_type,
+-            const common_chat_session & chat_session = {});
++            const common_chat_session & chat_session = {},
++            std::vector<server_checkpoint_probe> checkpoint_probes = {});
+     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
+     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
+     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 526a144..66afeb5 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -57,6 +57,55 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
+     return res;
+ }
+ 
++bool server_prompt::has_named(int64_t n_tokens_max) const {
++    for (const auto & [name, ckpt] : names) {
++        if (ckpt->n_tokens <= n_tokens_max) {
++            return true;
++        }
++    }
++    return false;
++}
++
++std::shared_ptr<const common_prompt_checkpoint> server_prompt::find_checkpoint(int64_t n_tokens) const {
++    for (const auto & ckpt : checkpoints) {
++        if (ckpt->n_tokens == n_tokens) {
++            return ckpt;
++        }
++    }
++    return nullptr;
++}
++
++bool server_prompt::is_named(const common_prompt_checkpoint & ckpt) const {
++    for (const auto & [name, named] : names) {
++        if (named.get() == &ckpt) {
++            return true;
++        }
++    }
++    return false;
++}
++
++std::vector<std::string> server_prompt::names_of(const common_prompt_checkpoint & ckpt) const {
++    std::vector<std::string> res;
++    for (const auto & [name, named] : names) {
++        if (named.get() == &ckpt) {
++            res.push_back(name);
++        }
++    }
++    return res;
++}
++
++std::list<std::shared_ptr<const common_prompt_checkpoint>>::iterator server_prompt::erase_checkpoint(
++        std::list<std::shared_ptr<const common_prompt_checkpoint>>::iterator it) {
++    for (auto it_name = names.begin(); it_name != names.end();) {
++        if (it_name->second == *it) {
++            it_name = names.erase(it_name);
++        } else {
++            ++it_name;
++        }
++    }
++    return checkpoints.erase(it);
++}
++
+ //
+ // server_prompt_cache
+ //
+@@ -154,6 +203,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
+             /*.tokens      =*/ prompt.tokens.clone(),
+             /*.checkpoints =*/ prompt.checkpoints,
+             /*.lora        =*/ prompt.lora,
++            /*.names       =*/ prompt.names,
+         },
+         /*.data   =*/ {
+             /*.main =*/ std::move(state_data_tgt),
+@@ -191,8 +241,8 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
+ 
+         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
+ 
+-        // don't trash large prompts
+-        if (f_keep_cur < 0.25f) {
++        // don't trash large prompts, unless a request named a checkpoint within the shared prefix
++        if (f_keep_cur < 0.25f && !it->prompt.has_named(lcp_cur)) {
+             continue;
+         }
+ 
+@@ -264,9 +314,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
+         }
+ 
+-        prompt = std::move(it_best->prompt);
++        // a prompt that shares little with the new one is chosen only for a named checkpoint (see find_better()), and
++        // stays in the cache for its own conversation
++        if (lcp_best < 0.25f * it_best->prompt.tokens.size()) {
++            prompt = it_best->prompt.clone();
++        } else {
++            prompt = std::move(it_best->prompt);
+ 
+-        states.erase(it_best);
++            states.erase(it_best);
++        }
+ 
+         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
+     }
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index f1be0fe..706db33 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -4,6 +4,7 @@
+ #include "server-task.h"
+ 
+ #include <list>
++#include <map>
+ #include <memory>
+ #include <vector>
+ 
+@@ -28,11 +29,30 @@ struct server_prompt {
+     // TODO: slot files do not store it
+     std::vector<common_adapter_lora_info> lora;
+ 
++    // the checkpoints that requests named, by name: a named checkpoint is never thinned or evicted, only invalidated
++    // TODO: slot files do not store it
++    std::map<std::string, std::shared_ptr<const common_prompt_checkpoint>> names;
++
+     void clear() {
+         tokens.clear();
+         checkpoints.clear();
++        names.clear();
+     }
+ 
++    bool is_named(const common_prompt_checkpoint & ckpt) const;
++
++    // whether a named checkpoint is at most n_tokens_max into the prompt
++    bool has_named(int64_t n_tokens_max) const;
++
++    // the checkpoint at n_tokens, if any
++    std::shared_ptr<const common_prompt_checkpoint> find_checkpoint(int64_t n_tokens) const;
++
++    std::vector<std::string> names_of(const common_prompt_checkpoint & ckpt) const;
++
++    // erases a checkpoint and its names, returns the next one
++    std::list<std::shared_ptr<const common_prompt_checkpoint>>::iterator erase_checkpoint(
++            std::list<std::shared_ptr<const common_prompt_checkpoint>>::iterator it);
++
+     int n_tokens() const {
+         return tokens.size();
+     }
+@@ -42,6 +62,7 @@ struct server_prompt {
+             tokens.clone(),
+             checkpoints,
+             lora,
++            names,
+         };
+     }
+ 
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index b558a2e..071cb78 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -128,6 +128,13 @@ struct task_params {
+     // message spans for checkpointing
+     common_chat_msg_spans message_spans;
+ 
++    // the checkpoints that the request names, at distinct prompt positions in ascending order
++    struct named_checkpoint {
++        int32_t                  n_tokens;
++        std::vector<std::string> names;
++    };
++    std::vector<named_checkpoint> named_checkpoints;
++
+     // Embeddings
+     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
+ 

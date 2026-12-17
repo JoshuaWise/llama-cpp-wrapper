@@ -80,6 +80,17 @@ export interface GenerationParams {
 	readonly [key: string]: unknown;
 }
 
+// A named context checkpoint at the end of message `after_message`, as that message renders when the request's next
+// message (an assistant message after the last) has different content. On models that can only roll back
+// to a checkpoint (hybrid and sliding-window), a named checkpoint is never thinned or evicted: it stays until a request
+// gives its name to another position, or a prompt diverges before it. Several names can share one checkpoint. A name
+// belongs to the slot, which holds at most `namedCheckpoints` names (8 by default), so names are meant to be reused;
+// a position that's already cached without a checkpoint can't get one, and its names are dropped.
+export interface ChatCheckpoint {
+	readonly after_message: number;
+	readonly name: string;
+}
+
 // A chat completion request: llama-server's /v1/chat/completions body.
 export interface ChatRequest extends GenerationParams {
 	readonly messages: ReadonlyArray<ChatMessage>;
@@ -95,6 +106,7 @@ export interface ChatRequest extends GenerationParams {
 	// lets Engine.endReasoning() end this completion's reasoning while it runs
 	readonly reasoning_control?: boolean;
 	readonly response_format?: { readonly [key: string]: unknown };
+	readonly checkpoints?: ReadonlyArray<ChatCheckpoint>;
 }
 
 // A raw completion request: llama-server's /completion body (the prompt is used as is, with no chat template).
