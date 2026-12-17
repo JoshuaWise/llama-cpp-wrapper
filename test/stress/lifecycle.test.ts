@@ -102,6 +102,46 @@ describe('engine lifecycle stress', () => {
 		}
 	});
 
+	it('frees named checkpoints on close()', async () => {
+		// a sliding-window model, whose checkpoints hold its window's KV cache (about 4 MiB each here, so that a cycle
+		// makes about 14 MiB of them)
+		const run = async () => {
+			const engine = await loadEngine({
+				model: models.gemma3,
+				contextSize: 2048,
+				parallel: 1,
+				args: quiet,
+			});
+			const messages: ChatRequest['messages'] = [
+				{ role: 'system', content: 'You are terse. '.repeat(60) },
+				{ role: 'user', content: 'Say hi.' },
+			];
+			const result = await engine.chat({
+				messages,
+				max_tokens: 4,
+				temperature: 0,
+				checkpoints: [
+					{ after_message: 0, name: 'system' },
+					{ after_message: 1, name: 'turn' },
+				],
+			});
+			expect(result.usage?.prompt_tokens).toBeGreaterThan(0);
+			await engine.close();
+		};
+		const windowCycles = Math.max(10, Math.round(cycles / 10));
+		for (let i = 0; i < windowCycles; i++) await run();
+		const growth: number[] = [];
+		for (let window = 0; window < 2; window++) {
+			const before = await settledRss();
+			for (let i = 0; i < windowCycles; i++) await run();
+			growth.push((await settledRss()) - before);
+		}
+		console.log(
+			`RSS growth over two windows of ${windowCycles} cycles with named checkpoints: ${growth.map((g) => g.toFixed(1)).join(', ')} MiB`
+		);
+		expect(Math.min(...growth)).toBeLessThan(Math.max(32, cycles * 0.25));
+	});
+
 	it('closes during prompt processing and during generation', async () => {
 		// a prompt in small batches (the model's context is 128 tokens) takes several decodes to process
 		const longPrompt: ChatRequest = {

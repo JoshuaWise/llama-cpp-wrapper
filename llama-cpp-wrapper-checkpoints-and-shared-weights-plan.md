@@ -404,3 +404,5 @@ Status: done (patch 0015).
 - Update the main plan: Phase 0's weight-sharing decision becomes (c), and resolve open questions 1 and 3. Add requirement rows for named checkpoints and shared weights to "Requirement → llama.cpp mechanism", and two acceptance-test entries to "Requirements":
     - "Checkpoints at caller-chosen message boundaries, kept until replaced or invalidated."
     - "A second engine on an already-loaded model's weights, with its own context, created and closed independently."
+
+Status: docs and plan updates done. The stress suite checks that named checkpoints are freed on `close()` (on Gemma 3 270M, whose checkpoints are about 4 MiB each; RSS grows by 1.0 and −0.1 MiB over two windows of 10 cycles). The acceptance additions (named checkpoints through eviction, a prune and a compaction; a two-slot utility engine on a 65536-token Q8_0 owner) are written but not yet run: this environment ran out of memory running them, so they, the sanitizer runs and Metal run on macOS.

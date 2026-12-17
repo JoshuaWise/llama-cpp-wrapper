@@ -10,7 +10,9 @@ import {
 	loadEngine,
 	Tool,
 } from '../../dist/index';
+import { native } from '../native/native';
 import { solidPng } from '../native/png';
+import { expectedPosition, namedPositions } from '../native/slot-checkpoints';
 
 // The real models the acceptance suite runs, read from the JSON file named by $LLAMA_CPP_WRAPPER_ACCEPTANCE. Every key
 // is optional; a model that isn't listed is reported and skipped.
@@ -212,6 +214,177 @@ for (const [kind, model] of prefixReuseModels) {
 				reusesHistory(await turn(`Ignore these facts: ${cubes} Name a star.`));
 			} finally {
 				await engine.close();
+			}
+		});
+	});
+}
+
+// An agent's conversation: each turn a question, a tool call, its (long) result, and the model's answer, requested with
+// a name at the system message and one before the latest result.
+for (const [kind, model] of prefixReuseModels) {
+	describeIf(model, kind)(`${kind} model named checkpoints`, () => {
+		it('keeps them past eviction, where the definition puts them, for a prune and a compaction', async () => {
+			const engine = await loadEngine({
+				model,
+				contextSize: 16384,
+				parallel: 1,
+				contextCheckpoints: 2,
+				args: extraArgs,
+			});
+			try {
+				const system: ChatMessage = {
+					role: 'system',
+					content: `You are a concise weather assistant. ${'Answer in one short sentence. '.repeat(40)}`,
+				};
+				const messages: ChatMessage[] = [system];
+				const cities = [
+					'Paris',
+					'Oslo',
+					'Lima',
+					'Cairo',
+					'Hanoi',
+					'Quito',
+					'Perth',
+					'Dakar',
+				];
+				let request: ChatRequest = { messages };
+				let resultIndex = 0;
+				for (const [i, city] of cities.entries()) {
+					const id = `call_${i}`;
+					messages.push(
+						{ role: 'user', content: `What's the weather in ${city}?` },
+						{
+							role: 'assistant',
+							content: '',
+							tool_calls: [
+								{
+									id,
+									type: 'function',
+									function: {
+										name: 'get_weather',
+										arguments: JSON.stringify({ city }),
+									},
+								},
+							],
+						},
+						{
+							role: 'tool',
+							tool_call_id: id,
+							content: `${city}: ${'sunny, 21 C, light wind; '.repeat(30)}`,
+						}
+					);
+					resultIndex = messages.length - 1;
+					request = {
+						messages: [...messages],
+						tools: [weatherTool],
+						max_tokens: 16,
+						temperature: 0,
+						id_slot: 0,
+						chat_template_kwargs: { enable_thinking: false },
+						checkpoints: [
+							{ after_message: 0, name: 'system' },
+							{ after_message: resultIndex - 1, name: 'result' },
+						],
+					};
+					const answer = await engine.chat(request);
+					messages.push({
+						role: 'assistant',
+						content: text(answer.parts, 'content') || 'ok',
+					});
+				}
+				const positions = await namedPositions(engine);
+				expect(positions.system).toBe(await expectedPosition(engine, request, 0));
+				expect(positions.result).toBe(
+					await expectedPosition(engine, request, resultIndex - 1)
+				);
+
+				// prune: the latest result is dropped from the history
+				const pruned = messages.map((m, i) =>
+					i === resultIndex ? { ...m, content: '(result pruned)' } : m
+				);
+				const afterPrune = await engine.chat({
+					...request,
+					messages: [...pruned, { role: 'user', content: 'And tomorrow?' }],
+					checkpoints: [{ after_message: 0, name: 'system' }],
+				});
+				expect(afterPrune.timings?.cache_n).toBeGreaterThanOrEqual(
+					positions.result
+				);
+
+				// compaction: a summary replaces the history
+				const compacted = await engine.chat({
+					...request,
+					messages: [
+						system,
+						{
+							role: 'user',
+							content: `Earlier you reported the weather in ${cities.join(', ')}. Which was warmest?`,
+						},
+					],
+					checkpoints: [],
+				});
+				expect(compacted.timings?.cache_n).toBeGreaterThanOrEqual(
+					positions.system
+				);
+			} finally {
+				await engine.close();
+			}
+		});
+
+		it("runs a two-slot utility engine on the main engine's weights", async () => {
+			const main = await loadEngine({
+				model,
+				contextSize: 65536,
+				parallel: 1,
+				cacheTypeK: 'q8_0',
+				cacheTypeV: 'q8_0',
+				args: extraArgs,
+			});
+			try {
+				// device memory in use plus resident memory (a software GPU's device memory is the process's own)
+				const memory = () =>
+					native()
+						.deviceMemory()
+						.reduce((sum, d) => sum + d.total - d.free, 0)
+					+ process.memoryUsage().rss;
+				const ask = (content: string): ChatRequest => ({
+					messages: [{ role: 'user', content }],
+					max_tokens: 32,
+					temperature: 0,
+					chat_template_kwargs: { enable_thinking: false },
+				});
+				const before = memory();
+				const start = performance.now();
+				const utility = await loadEngine({
+					weightsFrom: main,
+					contextSize: 16384,
+					parallel: 2,
+					cacheTypeK: 'q8_0',
+					cacheTypeV: 'q8_0',
+					args: ['--cache-ram', '0', ...extraArgs],
+				});
+				const created = performance.now() - start;
+				const cost = memory() - before;
+				try {
+					console.log(
+						`${kind}: utility engine created in ${created.toFixed(0)} ms, ${(cost / 1024 ** 2).toFixed(0)} MiB`
+					);
+					const [a, b, own] = await Promise.all([
+						utility.chat(ask('Name a color.')),
+						utility.chat(ask('Name a fruit.')),
+						main.chat(ask('Name a planet.')),
+					]);
+					for (const result of [a, b, own])
+						expect(text(result.parts, 'content').length).toBeGreaterThan(0);
+					expect(text(a.parts, 'reasoning')).toBe('');
+				} finally {
+					await utility.close();
+				}
+				expect(
+					text((await main.chat(ask('Name a moon.'))).parts, 'content').length
+				).toBeGreaterThan(0);
+			} finally {
+				await main.close();
 			}
 		});
 	});
