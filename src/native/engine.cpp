@@ -49,6 +49,18 @@ struct request_state {
     std::thread thread;
 };
 
+// A model the engines on it share: freed, with the backend reference taken for it, once the last of them closes.
+struct owned_model {
+    llama_model * model = nullptr;
+
+    ~owned_model() {
+        if (model != nullptr) {
+            llama_model_free(model);
+            backend_release();
+        }
+    }
+};
+
 // A loaded model that another engine shares, and the path it was loaded from.
 struct shared_weights {
     std::shared_ptr<llama_model> model;
@@ -158,34 +170,37 @@ std::variant<std::string, engine_error> engine_core::load(const std::vector<std:
     if (!ctx->load_model(params, model.get())) {
         routes.reset();
         ctx.reset();
+        const bool shared = model != nullptr;
+        model.reset();
         if (load_abort) {
             return load_aborted;
         }
         const std::string context =
             params.n_ctx == 0 ? "the model's training context size" : "context size " + std::to_string(params.n_ctx);
         return engine_error{500, "server_error",
-                            (model ? "failed to create a context on the weights of model '"
-                                   : "failed to load model '") +
+                            (shared ? "failed to create a context on the weights of model '"
+                                    : "failed to load model '") +
                                 params.model.path + "' with " + context + " (llama.cpp's log has the details)"};
     }
     if (!model) {
-        // the model keeps llama.cpp's state alive while any engine (or a load about to start) shares it
+        // allocated before the context gives the model up, so that nothing can fail in between
+        auto owned = std::make_shared<owned_model>();
         backend_acquire();
-        model = std::shared_ptr<llama_model>(ctx->release_model(), [](llama_model * released) {
-            llama_model_free(released);
-            backend_release();
-        });
+        owned->model = ctx->release_model();
+        model = std::shared_ptr<llama_model>(owned, owned->model);
     }
     routes->update_meta(*ctx);
     std::string meta = meta_json(ctx->get_meta(), params);
 
     // a model aborted now is freed after the lock is released (in reverse order of declaration), which can take long
+    std::shared_ptr<llama_model> aborted_model;
     std::unique_ptr<server_context> aborted_ctx;
     std::unique_ptr<server_routes> aborted_routes;
     std::lock_guard<std::mutex> lock(mutex);
     if (load_abort) {
         aborted_routes = std::move(routes);
         aborted_ctx = std::move(ctx);
+        aborted_model = std::move(model);
         return load_aborted;
     }
     loop_thread = std::thread([this] {

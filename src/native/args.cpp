@@ -48,7 +48,8 @@ static std::optional<std::string> model_setting(const common_params & params) {
         {params.main_gpu != defaults.main_gpu, "--main-gpu"},
         {std::any_of(std::begin(params.tensor_split), std::end(params.tensor_split), [](float f) { return f != 0.0f; }), "--tensor-split"},
         {!params.fit_params_target.empty() && params.fit_params_target != defaults.fit_params_target, "--fit-target"},
-        {params.fit_params_min_ctx != defaults.fit_params_min_ctx, "--fit-ctx"},
+        // -c 0 sets it too, which the context size check reports
+        {params.n_ctx != 0 && params.fit_params_min_ctx != defaults.fit_params_min_ctx, "--fit-ctx"},
         {!params.lora_adapters.empty(), "--lora"},
         {!params.control_vectors.empty(), "--control-vector"},
         {!params.mmproj.path.empty() || is_remote(params.mmproj), "--mmproj"},
@@ -113,5 +114,9 @@ std::optional<args_error> parse_engine_args(const std::vector<std::string> & arg
         return args_error{*reason, true};
     }
     server_prepare_params(params);
+    if (shared_model != nullptr && params.n_ctx == 0) {
+        // the model's training context, unfitted to the memory left, could be far larger than it
+        return args_error{"an engine that shares another engine's weights needs a context size (-c)", false};
+    }
     return std::nullopt;
 }

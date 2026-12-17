@@ -262,7 +262,7 @@ Arguments that would load or change model-level state are rejected with a clear 
 - `--override-kv`, `--load-mode`, `-ot` and other tensor overrides, `--lora`, `--control-vector`;
 - `--mmproj`;
 - speculative decoding and MTP;
-- `--fit`, whose model-loading dry run doesn't apply.
+- `--fit-target` and `--fit-ctx`, whose model-loading dry run doesn't apply: a sibling isn't fitted, so it needs `-c` (a nonzero context size) instead.
 
 There's no consumer yet for multimodal input, speculation, or adapters on a sibling, so they stay rejected until one exists.
 
@@ -380,6 +380,8 @@ Exit: a written note of the results in the main plan, and any change to this des
 
 Status: done (patch 0015).
 
+- A sibling needs a nonzero `-c`: unfitted, the model's training context could take far more memory than is left. `-c 0` also sets `--fit-ctx`'s value, which is checked only with a nonzero context size.
+- Failed and aborted loads let go of the weights at once; the model's shared owner is allocated before the context gives it up, so an allocation failure can't free a model in use.
 - An engine loaded with `--lora` or `--control-vector` can't be shared: both apply to a context, so a sibling would silently run without them.
 - On lavapipe, device memory is the process's own host memory, and its free memory counts what the allocator keeps after a free as used; the tests measure device memory in use plus RSS around each close.
 - On lavapipe with Qwen3.5 2B (Q8_0 KV), the owner loads in 2.0 s and takes 2027 MiB; a two-slot 4096-token sibling takes 560–570 ms, mostly llama.cpp's warm-up decode, and 84 MiB; a second full load of the cached file takes 1.2 s.

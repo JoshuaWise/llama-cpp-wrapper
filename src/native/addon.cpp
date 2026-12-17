@@ -22,7 +22,10 @@ static Napi::Value ping(const Napi::CallbackInfo & info) {
 
 // The memory of each GPU device, in bytes: [{ name, free, total }]. Tests use it to check where weights live.
 static Napi::Value device_memory(const Napi::CallbackInfo & info) {
-    backend_acquire();
+    struct backend_reference {
+        backend_reference() { backend_acquire(); }
+        ~backend_reference() { backend_release(); }
+    } backend;
     Napi::Array result = Napi::Array::New(info.Env());
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
@@ -39,7 +42,6 @@ static Napi::Value device_memory(const Napi::CallbackInfo & info) {
         entry.Set("total", Napi::Number::New(info.Env(), static_cast<double>(total)));
         result.Set(result.Length(), entry);
     }
-    backend_release();
     return result;
 }
 

@@ -12,7 +12,7 @@ import {
 	loadEngine,
 	LlamaCppError,
 } from '../../dist/index';
-import { addonPath, models, native, quiet } from './native';
+import { addonPath, gpuBackend, models, native, quiet } from './native';
 
 jest.setTimeout(600_000);
 
@@ -247,7 +247,7 @@ describe('an engine on another engine’s weights', () => {
 					'--override-kv',
 					['--override-kv', 'tokenizer.ggml.add_bos_token=bool:false'],
 				],
-				['--override-tensor', ['-ot', 'blk\\.0\\..*=Vulkan0']],
+				['--override-tensor', ['-ot', `blk\\.0\\..*=${gpuBackend}0`]],
 				['--load-mode', ['--load-mode', 'none']],
 				['--lora', ['--lora', models.lfm2]],
 				['--control-vector', ['--control-vector', models.lfm2]],
@@ -257,6 +257,17 @@ describe('an engine on another engine’s weights', () => {
 				['--fit-ctx', ['--fit-ctx', '2048']],
 				['--split-mode', ['--split-mode', 'none']],
 			];
+			// unfitted, the model's training context could take far more memory than is left
+			for (const contextSize of [undefined, 0]) {
+				const error = await loadEngine({ ...sibling(main), contextSize }).catch(
+					(e: unknown) => e
+				);
+				expect([contextSize, error]).toMatchObject([
+					contextSize,
+					{ status: 400, type: 'invalid_request_error' },
+				]);
+				expect(String(error)).toMatch(/needs a context size \(-c\)/);
+			}
 			for (const [flag, args] of rejected) {
 				const error = await loadEngine(sibling(main, { args })).catch(
 					(e: unknown) => e
@@ -354,6 +365,7 @@ describe('process integration of shared weights', () => {
 			const m = { exports: {} };
 			process.dlopen(m, ${JSON.stringify(addonPath)});
 			const addon = m.exports;
+			const used = () => addon.deviceMemory().reduce((sum, d) => sum + d.total - d.free, 0) + process.memoryUsage().rss;
 			const load = async (args, weightsFrom) => { const e = new addon.Engine(); await e.load(args, weightsFrom); return e; };
 			(async () => { ${script} })().catch((err) => { console.log(JSON.stringify({ thrown: String(err) })); process.exitCode = 3; });
 		`;
@@ -398,8 +410,12 @@ describe('process integration of shared weights', () => {
 					sibling.request('chat_completions', ${JSON.stringify(body.replace('10000', '20'))}, () => {}).promise.then(resolve));
 			})();
 			await globalThis.generating;
-			for (let i = 0; i < 10; i++) { globalThis.gc(); await new Promise((r) => setTimeout(r, 50)); }
-			console.log(JSON.stringify({ ok: true }));
+			const loaded = used();
+			for (let i = 0; i < 100 && loaded - used() < ${lfm2Size * 0.8}; i++) {
+				globalThis.gc();
+				await new Promise((r) => setTimeout(r, 50));
+			}
+			console.log(JSON.stringify({ ok: true, freed: loaded - used() > ${lfm2Size * 0.8} }));
 		`,
 			['--expose-gc']
 		);
@@ -407,7 +423,8 @@ describe('process integration of shared weights', () => {
 			signal: null,
 			status: 0,
 		});
-		expect(JSON.parse(child.last)).toEqual({ ok: true });
+		// before exit, whose hooks would free them anyway
+		expect(JSON.parse(child.last)).toEqual({ ok: true, freed: true });
 	});
 
 	it('runs an owner and a sibling in a worker that is terminated mid-generation', () => {
