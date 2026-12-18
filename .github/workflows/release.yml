@@ -129,7 +129,10 @@ jobs:
     # the tests run on a software GPU (lavapipe): over an hour, as in CI
     timeout-minutes: 180
     steps:
+      # the submodule holds the chat templates the tests use
       - uses: actions/checkout@v4
+        with:
+          submodules: true
       - uses: actions/setup-node@v4
         with:
           node-version: 24
