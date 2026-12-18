@@ -182,8 +182,8 @@ exports[`GitHub workflows release.yml parses strictly, its jobs are complete, an
         {
           "if": "runner.os == 'Linux'",
           "name": "Install Linux build dependencies",
-          "run": "# Vulkan headers and loader for the build; Mesa's software Vulkan device (lavapipe) for the tests
-dnf install -y vulkan-loader-devel mesa-vulkan-drivers
+          "run": "# Vulkan headers and loader for the build
+dnf install -y vulkan-loader-devel
 pipx install cmake
 pipx install ninja
 git clone --depth=1 --branch "$VULKAN_HEADERS" https://github.com/KhronosGroup/Vulkan-Headers /tmp/vulkan-headers
@@ -211,20 +211,17 @@ if echo "$deps" | grep -q '/usr/include/vulkan/vulkan_core.h'; then exit 1; fi
 ",
         },
         {
+          "if": "runner.os == 'macOS'",
           "name": "Fetch test models",
           "run": "node scripts/fetch-test-models.mjs",
         },
         {
-          "env": {
-            "GGML_VK_VISIBLE_DEVICES": "\${{ runner.os == 'Linux' && '0' || '' }}",
-          },
+          "if": "runner.os == 'macOS'",
           "name": "Test",
           "run": "npm test -- --runInBand",
         },
         {
-          "env": {
-            "GGML_VK_VISIBLE_DEVICES": "\${{ runner.os == 'Linux' && '0' || '' }}",
-          },
+          "if": "runner.os == 'macOS'",
           "name": "Packaging smoke test",
           "run": "node scripts/smoke-test.mjs test/models/stories15M-q4_0.gguf",
         },
@@ -234,6 +231,20 @@ if echo "$deps" | grep -q '/usr/include/vulkan/vulkan_core.h'; then exit 1; fi
             "if-no-files-found": "error",
             "name": "prebuilds-\${{ matrix.platform }}",
             "path": "prebuilds/\${{ matrix.platform }}",
+          },
+        },
+        {
+          "if": "runner.os == 'Linux'",
+          "name": "Pack llama-server",
+          "run": "tar -czf server.tar.gz -C build/\${{ matrix.platform }} bin",
+        },
+        {
+          "if": "runner.os == 'Linux'",
+          "uses": "actions/upload-artifact@v4",
+          "with": {
+            "if-no-files-found": "error",
+            "name": "server-\${{ matrix.platform }}",
+            "path": "server.tar.gz",
           },
         },
       ],
@@ -304,6 +315,7 @@ if echo "$deps" | grep -q '/usr/include/vulkan/vulkan_core.h'; then exit 1; fi
     "publish": {
       "needs": [
         "build",
+        "test-linux",
         "no-vulkan",
       ],
       "permissions": {
@@ -387,6 +399,75 @@ esac
 ",
         },
       ],
+    },
+    "test-linux": {
+      "needs": "build",
+      "runs-on": "\${{ matrix.os }}",
+      "steps": [
+        {
+          "uses": "actions/checkout@v4",
+        },
+        {
+          "uses": "actions/setup-node@v4",
+          "with": {
+            "node-version": 24,
+          },
+        },
+        {
+          "run": "sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1",
+        },
+        {
+          "run": "npm ci",
+        },
+        {
+          "uses": "actions/download-artifact@v4",
+          "with": {
+            "name": "prebuilds-\${{ matrix.platform }}",
+            "path": "prebuilds/\${{ matrix.platform }}",
+          },
+        },
+        {
+          "uses": "actions/download-artifact@v4",
+          "with": {
+            "name": "server-\${{ matrix.platform }}",
+          },
+        },
+        {
+          "run": "mkdir -p build/\${{ matrix.platform }} && tar -xzf server.tar.gz -C build/\${{ matrix.platform }}",
+        },
+        {
+          "run": "node scripts/fetch-test-models.mjs",
+        },
+        {
+          "env": {
+            "GGML_VK_VISIBLE_DEVICES": "0",
+          },
+          "name": "Test",
+          "run": "npm test -- --runInBand",
+        },
+        {
+          "env": {
+            "GGML_VK_VISIBLE_DEVICES": "0",
+          },
+          "name": "Packaging smoke test",
+          "run": "node scripts/smoke-test.mjs test/models/stories15M-q4_0.gguf",
+        },
+      ],
+      "strategy": {
+        "fail-fast": true,
+        "matrix": {
+          "include": [
+            {
+              "os": "ubuntu-24.04",
+              "platform": "linux-x64",
+            },
+            {
+              "os": "ubuntu-24.04-arm",
+              "platform": "linux-arm64",
+            },
+          ],
+        },
+      },
     },
     "version": {
       "runs-on": "ubuntu-24.04",

@@ -57,8 +57,8 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
-          # Vulkan headers and loader for the build; Mesa's software Vulkan device (lavapipe) for the tests
-          dnf install -y vulkan-loader-devel mesa-vulkan-drivers
+          # Vulkan headers and loader for the build
+          dnf install -y vulkan-loader-devel
           pipx install cmake
           pipx install ninja
           git clone --depth=1 --branch "$VULKAN_HEADERS" https://github.com/KhronosGroup/Vulkan-Headers /tmp/vulkan-headers
@@ -82,18 +82,17 @@ jobs:
           echo "$deps" | grep -q '/usr/local/include/vulkan/vulkan_core.h'
           if echo "$deps" | grep -q '/usr/include/vulkan/vulkan_core.h'; then exit 1; fi
 
+      # Linux builds are tested in test-linux, outside the container
       - name: Fetch test models
+        if: runner.os == 'macOS'
         run: node scripts/fetch-test-models.mjs
 
       - name: Test
-        env:
-          # the runners have no GPU: select the software Vulkan device explicitly
-          GGML_VK_VISIBLE_DEVICES: ${{ runner.os == 'Linux' && '0' || '' }}
+        if: runner.os == 'macOS'
         run: npm test -- --runInBand
 
       - name: Packaging smoke test
-        env:
-          GGML_VK_VISIBLE_DEVICES: ${{ runner.os == 'Linux' && '0' || '' }}
+        if: runner.os == 'macOS'
         run: node scripts/smoke-test.mjs test/models/stories15M-q4_0.gguf
 
       - uses: actions/upload-artifact@v4
@@ -101,6 +100,57 @@ jobs:
           name: prebuilds-${{ matrix.platform }}
           path: prebuilds/${{ matrix.platform }}
           if-no-files-found: error
+
+      # llama-server for test-linux's parity test (a tarball keeps the executable bit)
+      - name: Pack llama-server
+        if: runner.os == 'Linux'
+        run: tar -czf server.tar.gz -C build/${{ matrix.platform }} bin
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: server-${{ matrix.platform }}
+          path: server.tar.gz
+          if-no-files-found: error
+
+  # The Linux binaries, built in manylinux_2_28, tested on a current distribution: the container's Mesa has no software
+  # Vulkan device (lavapipe) for the tests to run on.
+  test-linux:
+    needs: build
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-24.04
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: prebuilds-${{ matrix.platform }}
+          path: prebuilds/${{ matrix.platform }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-${{ matrix.platform }}
+      - run: mkdir -p build/${{ matrix.platform }} && tar -xzf server.tar.gz -C build/${{ matrix.platform }}
+      - run: node scripts/fetch-test-models.mjs
+      - name: Test
+        env:
+          # the runners have no GPU: select the software Vulkan device explicitly
+          GGML_VK_VISIBLE_DEVICES: '0'
+        run: npm test -- --runInBand
+      - name: Packaging smoke test
+        env:
+          GGML_VK_VISIBLE_DEVICES: '0'
+        run: node scripts/smoke-test.mjs test/models/stories15M-q4_0.gguf
 
   # Loading on a machine without a Vulkan loader must fail with NoGpuError, naming the Vulkan backend's load failure.
   no-vulkan:
@@ -133,7 +183,7 @@ jobs:
               });'
 
   publish:
-    needs: [build, no-vulkan]
+    needs: [build, test-linux, no-vulkan]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
