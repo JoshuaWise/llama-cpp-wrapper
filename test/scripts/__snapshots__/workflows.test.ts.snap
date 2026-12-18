@@ -235,8 +235,8 @@ if echo "$deps" | grep -q '/usr/include/vulkan/vulkan_core.h'; then exit 1; fi
         },
         {
           "if": "runner.os == 'Linux'",
-          "name": "Pack llama-server",
-          "run": "tar -czf server.tar.gz -C build/\${{ matrix.platform }} bin",
+          "name": "Pack the build",
+          "run": "tar -czf server.tar.gz -C build/\${{ matrix.platform }} bin CMakeCache.txt",
         },
         {
           "if": "runner.os == 'Linux'",
@@ -415,6 +415,9 @@ esac
           "with": {
             "node-version": 24,
           },
+        },
+        {
+          "run": "git -C deps/llama.cpp fetch --depth=1 origin tag "$(node -p 'require("./package.json").llamaCppTag')"",
         },
         {
           "run": "sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1",

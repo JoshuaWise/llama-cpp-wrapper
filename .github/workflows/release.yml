@@ -101,10 +101,11 @@ jobs:
           path: prebuilds/${{ matrix.platform }}
           if-no-files-found: error
 
-      # llama-server for test-linux's parity test (a tarball keeps the executable bit)
-      - name: Pack llama-server
+      # for test-linux: llama-server for the parity test, and the CMake cache the build test reads (a tarball keeps
+      # the executable bit)
+      - name: Pack the build
         if: runner.os == 'Linux'
-        run: tar -czf server.tar.gz -C build/${{ matrix.platform }} bin
+        run: tar -czf server.tar.gz -C build/${{ matrix.platform }} bin CMakeCache.txt
 
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
@@ -136,6 +137,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      # the shallow submodule lacks the pinned tag, which the build fetched to name its version
+      - run: git -C deps/llama.cpp fetch --depth=1 origin tag "$(node -p 'require("./package.json").llamaCppTag')"
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
       - run: npm ci
       - uses: actions/download-artifact@v4
