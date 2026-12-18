@@ -126,6 +126,8 @@ jobs:
           - platform: linux-arm64
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
+    # the tests run on a software GPU (lavapipe): over an hour, as in CI
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

@@ -468,6 +468,7 @@ esac
           ],
         },
       },
+      "timeout-minutes": 180,
     },
     "version": {
       "runs-on": "ubuntu-24.04",
