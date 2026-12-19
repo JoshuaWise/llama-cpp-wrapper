@@ -25,4 +25,4 @@ function loadNative(): NativeBinding {
 }
 
 // The API, backed by the host platform's prebuilt addon.
-export const { llamaCppBuild, loadEngine } = makeApi(loadNative());
+export const { gpuDevices, llamaCppBuild, loadEngine } = makeApi(loadNative());

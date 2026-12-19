@@ -3,10 +3,11 @@ import {
 	ChatRequest,
 	ContextSizeExceededError,
 	Engine,
+	gpuDevices,
 	loadEngine,
 	NoGpuError,
 } from '../../dist/index';
-import { models, quiet } from './native';
+import { gpuBackend, models, quiet } from './native';
 
 jest.setTimeout(120_000);
 
@@ -27,6 +28,28 @@ describe('public API', () => {
 	it('loads an engine with its metadata', () => {
 		expect(engine.meta.slots).toBe(1);
 		expect(engine.meta.contextSize).toBeGreaterThan(0);
+	});
+
+	it('lists the GPU devices, by the names --device takes', async () => {
+		const devices = gpuDevices();
+		expect(devices.length).toBeGreaterThan(0);
+		for (const device of devices) {
+			expect(device.name).toMatch(new RegExp(`^${gpuBackend}\\d+$`));
+			expect(device.description).not.toBe('');
+			expect(device.total).toBeGreaterThan(0);
+			expect(device.free).toBeGreaterThanOrEqual(0);
+			expect(device.free).toBeLessThanOrEqual(device.total);
+			// Apple silicon's GPU shares the RAM; under Vulkan it depends on the GPU
+			if (process.platform === 'darwin') expect(device.unifiedMemory).toBe(true);
+			else expect(typeof device.unifiedMemory).toBe('boolean');
+		}
+		const pinned = await loadEngine({
+			model: models.stories,
+			contextSize: 256,
+			parallel: 1,
+			args: [...quiet, '--device', devices[0].name],
+		});
+		await pinned.close();
 	});
 
 	it('chats, counting the prompt exactly', async () => {

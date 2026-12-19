@@ -59,6 +59,8 @@ An `Engine` has:
 | `request(route, body, opts)`                 | any of the above, plus `/props` and `/slots` | The escape hatch, by route name (`'chat_completions'`, `'props'`, …): raw bodies in, parsed JSON out.                                                                                                                                                             |
 | `close()`                                    |                                              | Stops in-flight work and frees the engine's context (and the model, unless another engine shares it); resolves once that memory is returned and every in-flight request has settled. Requests it stops reject with a `LlamaCppError` of type `unavailable_error`. |
 
+`gpuDevices()` lists the GPU devices engines can run on, each as `{ name, description, free, total, unifiedMemory }` with memory in bytes, e.g. to pick models that fit: `name` is what `--device` takes, and a device with `unifiedMemory` (an integrated GPU, or Apple silicon) shares the system's RAM, so its `total` (on a Mac, the GPU's recommended working set) isn't in addition to `os.totalmem()`. It's empty without a usable GPU.
+
 Errors are `LlamaCppError { status, type, message }` (llama-server's error types), with `ContextSizeExceededError { promptTokens, contextSize }` for prompts that don't fit and `NoGpuError` when an engine can't run entirely on a GPU.
 
 ### Entry points

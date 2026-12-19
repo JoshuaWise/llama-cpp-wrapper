@@ -20,7 +20,7 @@ jest.setTimeout(600_000);
 // the process's own, and its free memory counts what the allocator keeps after a free as used).
 function memoryInUse(): number {
 	const device = native()
-		.deviceMemory()
+		.gpuDevices()
 		.reduce((sum, d) => sum + d.total - d.free, 0);
 	return device + process.memoryUsage().rss;
 }

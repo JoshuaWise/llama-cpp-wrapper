@@ -72,7 +72,7 @@ describe('engine lifecycle stress', () => {
 			};
 			const freeDevice = () =>
 				native()
-					.deviceMemory()
+					.gpuDevices()
 					.reduce((sum, device) => sum + device.free, 0)
 				/ 1024 ** 2;
 			for (let i = 0; i < 150; i++) await run();

@@ -346,7 +346,7 @@ for (const [kind, model] of prefixReuseModels) {
 				// device and resident memory apart: on unified memory a buffer can count in both
 				const memory = () => ({
 					device: native()
-						.deviceMemory()
+						.gpuDevices()
 						.reduce((sum, d) => sum + d.total - d.free, 0),
 					resident: process.memoryUsage().rss,
 				});
