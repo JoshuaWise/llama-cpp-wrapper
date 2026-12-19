@@ -348,6 +348,7 @@ describe('engine load', () => {
 			['--no-op-offload'],
 			['-ngld', '3'],
 			['--moe-cache-cpu-share', '0.5'],
+			['--moe-cache-fit'],
 		];
 		for (const placement of cpuPlacements) {
 			const error = await loadError([...storiesArgs, ...placement]);

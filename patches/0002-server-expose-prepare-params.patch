@@ -1,8 +1,8 @@
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 5fddbbf..fbc1040 100644
+index 7907794..f5b4284 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -5308,6 +5308,50 @@ struct server_res_generator : server_res_spipe {
+@@ -5724,6 +5724,52 @@ struct server_res_generator : server_res_spipe {
      }
  };
  
@@ -18,7 +18,9 @@ index 5fddbbf..fbc1040 100644
 +        }
 +
 +        // TODO @ngxson : fix this after the refactoring of the mtmd_encode interface, so the slots can run in parallel
-+        if (params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
++        // TODO: handle the -hf case: model.path is empty until the model is downloaded, so enc-dec models
++        //       from the hub are only caught after loading, in server_context_impl::load_model()
++        if (!params.model.path.empty() && params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
 +            SRV_WRN("%s", "encoder-decoder model, using n_parallel = 1\n");
 +            params.n_parallel = 1;
 +        }
@@ -54,10 +56,10 @@ index 5fddbbf..fbc1040 100644
      impl->callback_state = std::move(callback);
  }
 diff --git a/tools/server/server-context.h b/tools/server/server-context.h
-index 25b8e23..0cef9f4 100644
+index 4bd8cf3..a5c6c8b 100644
 --- a/tools/server/server-context.h
 +++ b/tools/server/server-context.h
-@@ -62,6 +62,10 @@ struct server_context_meta {
+@@ -63,6 +63,10 @@ struct server_context_meta {
  
  using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
  
@@ -69,10 +71,10 @@ index 25b8e23..0cef9f4 100644
      std::unique_ptr<server_context_impl> impl;
  
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index 73762dd..2953297 100644
+index 2c112c2..0fe41eb 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -128,53 +128,13 @@ static server_role_type server_role_detect(const common_params & params, server_
+@@ -128,55 +128,13 @@ static server_role_type server_role_detect(const common_params & params, server_
  }
  
  // adjust the params for the role; returns false on a configuration error
@@ -94,7 +96,9 @@ index 73762dd..2953297 100644
 -        }
 -
 -        // TODO @ngxson : fix this after the refactoring of the mtmd_encode interface, so the slots can run in parallel
--        if (params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
+-        // TODO: handle the -hf case: model.path is empty until the model is downloaded, so enc-dec models
+-        //       from the hub are only caught after loading, in server_context_impl::load_model()
+-        if (!params.model.path.empty() && params.n_parallel != 1 && common_get_gguf_info(params.model.path).is_enc_dec) {
 -            SRV_WRN("%s", "encoder-decoder model, using n_parallel = 1\n");
 -            params.n_parallel = 1;
 -        }
@@ -128,7 +132,7 @@ index 73762dd..2953297 100644
  
      // check early, so a missing llama-connect fails-fast
      if (params.server_connect) {
-@@ -973,7 +933,7 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
+@@ -978,7 +936,7 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
      // device enumeration for them and the CUDA primary context stays uncreated
      common_params_print_info(params, role_type == SERVER_ROLE_INSTANCE);
  

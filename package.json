@@ -87,7 +87,7 @@
         ]
     },
     "license": "MIT",
-    "llamaCppTag": "b13298",
+    "llamaCppTag": "b13518",
     "binary": {
         "napi_versions": [
             10

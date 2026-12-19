@@ -1,5 +1,5 @@
 diff --git a/common/common.cpp b/common/common.cpp
-index 5cd1fcb..a91c794 100644
+index 7fd7cb1..6f9b73d 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -1145,6 +1145,7 @@ struct common_init_result::impl {
@@ -10,13 +10,18 @@ index 5cd1fcb..a91c794 100644
      llama_context_ptr context;
  
      std::vector<llama_adapter_lora_ptr> lora;
-@@ -1277,19 +1278,24 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
+@@ -1734,21 +1735,28 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
          params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
  }
  
 -common_init_result::common_init_result(common_params & params, bool model_only) :
 +common_init_result::common_init_result(common_params & params, bool model_only, llama_model * model_borrowed) :
      pimpl(new impl{}) {
+-    common_moe_cache_fit(params);
++    if (model_borrowed == nullptr) {
++        common_moe_cache_fit(params);
++    }
+ 
      auto mparams = common_model_params_to_llama(params);
      auto cparams = common_context_params_to_llama(params);
  
@@ -42,7 +47,7 @@ index 5cd1fcb..a91c794 100644
  
      if (model_only) {
          return;
-@@ -1407,7 +1413,14 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1866,7 +1874,14 @@ common_init_result::common_init_result(common_params & params, bool model_only)
  }
  
  llama_model * common_init_result::model() {
@@ -58,7 +63,7 @@ index 5cd1fcb..a91c794 100644
  }
  
  llama_context * common_init_result::context() {
-@@ -1439,8 +1452,8 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
+@@ -1898,8 +1913,8 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model
      }
  }
  
@@ -70,10 +75,10 @@ index 5cd1fcb..a91c794 100644
      llama_model * model = res->model();
      if (model == NULL) {
 diff --git a/common/common.h b/common/common.h
-index 4615f3a..0973cad 100644
+index 2ffdcef..4092c3a 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -1034,12 +1034,17 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
+@@ -1056,12 +1056,17 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
  
  // note: defines the model, context, samplers, ets. lifetimes
  struct common_init_result {
@@ -92,7 +97,7 @@ index 4615f3a..0973cad 100644
      common_sampler * sampler(llama_seq_id seq_id);
      void reset_samplers();
  
-@@ -1052,7 +1057,7 @@ private:
+@@ -1074,7 +1079,7 @@ private:
  
  using common_init_result_ptr = std::unique_ptr<common_init_result>;
  
@@ -102,10 +107,10 @@ index 4615f3a..0973cad 100644
  struct llama_model_params   common_model_params_to_llama  (      common_params & params);
  struct llama_context_params common_context_params_to_llama(const common_params & params);
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index f6d8928..d438bae 100644
+index 1930ca8..b9e0499 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -1138,6 +1138,7 @@ private:
+@@ -1222,6 +1222,7 @@ private:
  
      // note: keep these alive - they determine the lifetime of the model, context, etc.
      common_init_result_ptr llama_init;
@@ -113,7 +118,7 @@ index f6d8928..d438bae 100644
  
      llama_context * ctx_tgt = nullptr;
  
-@@ -1268,7 +1269,7 @@ private:
+@@ -1378,7 +1379,7 @@ private:
  
      // load the model and initialize llama_context
      // this may also be called to resume from sleeping state
@@ -122,7 +127,7 @@ index f6d8928..d438bae 100644
          load_progress_data load_progress_text  (this, "text_model");
          load_progress_data load_progress_mmproj(this, "mmproj_model");
          load_progress_data load_progress_spec  (this, "spec_model");
-@@ -1279,6 +1280,7 @@ private:
+@@ -1389,6 +1390,7 @@ private:
          if (!is_resume) {
              load_progress_callback_user      = params.load_progress_callback;
              load_progress_callback_user_data = params.load_progress_callback_user_data;
@@ -130,7 +135,7 @@ index f6d8928..d438bae 100644
          }
  
          params_base = params;
-@@ -1377,7 +1379,7 @@ private:
+@@ -1489,7 +1491,7 @@ private:
              params_base.load_progress_callback_user_data = &load_progress_text;
          }
  
@@ -139,7 +144,7 @@ index f6d8928..d438bae 100644
  
          model_tgt = llama_init->model();
          ctx_tgt   = llama_init->context();
-@@ -5365,8 +5367,14 @@ private:
+@@ -5809,8 +5811,14 @@ private:
  server_context::server_context() : impl(new server_context_impl()) {}
  server_context::~server_context() = default;
  
@@ -157,10 +162,10 @@ index f6d8928..d438bae 100644
  
  void server_context::start_loop() {
 diff --git a/tools/server/server-context.h b/tools/server/server-context.h
-index bf90707..5c6604c 100644
+index 104c6dc..dde1661 100644
 --- a/tools/server/server-context.h
 +++ b/tools/server/server-context.h
-@@ -73,8 +73,14 @@ struct server_context {
+@@ -74,8 +74,14 @@ struct server_context {
      ~server_context();
  
      // load the model and initialize llama_context

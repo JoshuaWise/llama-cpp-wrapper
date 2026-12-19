@@ -98,5 +98,9 @@ std::optional<std::string> enforce_gpu_placement(common_params & params) {
     if (params.moe_cache_cpu_share > 0.0f) {
         return std::string("--moe-cache-cpu-share would compute MoE experts on the CPU");
     }
+    if (params.moe_cache_fit) {
+        // applied at load time, after these checks
+        return std::string("--moe-cache-fit can keep MoE experts in CPU memory and compute some of them on the CPU");
+    }
     return std::nullopt;
 }
