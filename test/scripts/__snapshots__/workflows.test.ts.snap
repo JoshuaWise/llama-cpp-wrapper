@@ -386,9 +386,11 @@ done
 ",
         },
         {
-          "env": {
-            "NODE_AUTH_TOKEN": "\${{ secrets.NPM_TOKEN }}",
-          },
+          "if": "startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish)",
+          "name": "Update npm",
+          "run": "npm install -g npm@latest",
+        },
+        {
           "if": "startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish)",
           "name": "Publish",
           "run": "# a pre-release version (e.g. 1.2.0-beta.1) mustn't become \`latest\`

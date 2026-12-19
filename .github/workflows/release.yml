@@ -235,12 +235,14 @@ jobs:
               const size = p.files.filter((f) => f.path.startsWith(`prebuilds/${dir}/`)).reduce((s, f) => s + f.size, 0);
               console.log(`  ${dir}: ${(size / 2 ** 20).toFixed(1)} MiB`);
             }'
+      # trusted publishing (through the job's OIDC token, with no npm token) needs npm 11.5.1 or later
+      - name: Update npm
+        if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish)
+        run: npm install -g npm@latest
       # a tag push publishes; a manual run publishes only from a tag, and only when asked to (runs from a branch, to try
       # the release, never publish)
       - name: Publish
         if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish)
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           # a pre-release version (e.g. 1.2.0-beta.1) mustn't become `latest`
           case "$(node -p 'require("./package.json").version')" in
