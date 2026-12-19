@@ -9,6 +9,7 @@ import {
 	ChatResult,
 	Engine,
 	EngineOptions,
+	gpuDevices,
 	loadEngine,
 	LlamaCppError,
 	Tool,
@@ -43,6 +44,37 @@ async function withEngine<T>(
 }
 
 const greedy = { max_tokens: 4, temperature: 0, id_slot: 0 };
+
+// Sends `copy` once `donor` generates, and aborts `donor` once `copy` is done: the donor stays busy for as long as the
+// copy may take the start of its prompt from it, however fast it generates.
+async function chatCopyingFrom(
+	engine: Engine,
+	donor: ChatRequest,
+	copy: ChatRequest
+): Promise<ChatResult> {
+	const abort = new AbortController();
+	let copied: Promise<ChatResult> | undefined;
+	let started: () => void = () => {};
+	const generating = new Promise<void>((resolve) => (started = resolve));
+	const donated = engine.chat(
+		{ ...donor, max_tokens: 4096, ignore_eos: true },
+		{
+			signal: abort.signal,
+			onChunk: () => {
+				copied ??= engine.chat(copy);
+				started();
+			},
+		}
+	);
+	await Promise.race([generating, donated]);
+	if (!copied) throw new Error('the donor finished without generating');
+	try {
+		return await copied;
+	} finally {
+		abort.abort();
+		await expect(donated).rejects.toBeInstanceOf(AbortError);
+	}
+}
 
 // A system message of a few hundred tokens, like an agent's instructions.
 const system: ChatMessage = {
@@ -129,6 +161,12 @@ describe.each([
 
 describe('named checkpoints on a hybrid model (LFM2)', () => {
 	const lfm2 = { model: models.lfm2, contextCheckpoints: 16 };
+	// a slot copies a prompt from another only with flash attention, which the macOS CI runner's virtual GPU lacks
+	const promptCopyIt = gpuDevices().some(
+		(d) => d.description === 'Apple Paravirtual device'
+	)
+		? it.skip
+		: it;
 
 	it('survive thinning', async () => {
 		// before the last minimum step of tokens, an unnamed checkpoint less than a step before a newer one is thinned
@@ -546,186 +584,160 @@ describe('named checkpoints on a hybrid model (LFM2)', () => {
 		expect(paused.names.system).toBeGreaterThan(100);
 	});
 
-	it('past the prefix that a copied prompt shares are dropped by the slot that copies it', async () => {
-		const other: ChatMessage = {
-			role: 'system',
-			content: `You are a poet. ${'Answer in rhymes, with care for the meter of each line. '.repeat(50)}`,
-		};
-		await withEngine(
-			{
-				...lfm2,
-				parallel: 2,
-				kvUnified: true,
-				// no prompt cache and no clearing of idle slots: slot 1 keeps its prompt until the copy replaces it
-				args: [
-					'--cache-ram',
-					'0',
-					'--no-cache-idle-slots',
-					'--ctx-checkpoints-named',
-					'1',
-				],
-			},
-			async (engine) => {
-				await converse(engine, 1, {
-					slot: 1,
-					checkpoints: () => [{ after_message: 0, name: 'a' }],
-				});
-				expect((await namedPositions(engine, 1)).a).toBeGreaterThan(100);
-
-				// slot 1 copies the start of its prompt from slot 0, which is busy with the same system message
-				const asked: ChatMessage[] = [other, userTurn(2)];
-				let copied: Promise<ChatResult> | undefined;
-				await engine.chat(
-					{
-						...greedy,
-						id_slot: 0,
-						max_tokens: 200,
-						ignore_eos: true,
-						messages: [other, userTurn(1)],
-						// stays with slot 0: on slot 1 it would go over the limit with 'b'
-						checkpoints: [{ after_message: 0, name: 'c' }],
-					},
-					{
-						onChunk: () => {
-							copied ??= engine.chat({
-								...greedy,
-								id_slot: 1,
-								messages: asked,
-								checkpoints: [{ after_message: 0, name: 'b' }],
-							});
-						},
-					}
-				);
-				const result = await copied;
-				expect(result?.timings?.cache_n).toBeGreaterThan(300);
-
-				// the slot holds one name, 'b': slot 1's old 'a' went with the prompt the copy replaced
-				const continued = await engine.chat({
-					...greedy,
-					id_slot: 1,
-					messages: [
-						...asked,
-						{
-							role: 'assistant',
-							content: result?.parts.map((p) => p.text).join('') || 'ok',
-						},
-						userTurn(3),
+	promptCopyIt(
+		'past the prefix that a copied prompt shares are dropped by the slot that copies it',
+		async () => {
+			const other: ChatMessage = {
+				role: 'system',
+				content: `You are a poet. ${'Answer in rhymes, with care for the meter of each line. '.repeat(50)}`,
+			};
+			await withEngine(
+				{
+					...lfm2,
+					parallel: 2,
+					kvUnified: true,
+					// no prompt cache and no clearing of idle slots: slot 1 keeps its prompt until the copy replaces it
+					args: [
+						'--cache-ram',
+						'0',
+						'--no-cache-idle-slots',
+						'--ctx-checkpoints-named',
+						'1',
 					],
-					checkpoints: [{ after_message: 0, name: 'b' }],
-				});
-				expect(continued.timings?.cache_n).toBeGreaterThan(300);
-				expect(Object.keys(await namedPositions(engine, 1))).toEqual(['b']);
-				expect((await namedPositions(engine, 0)).c).toBeGreaterThan(300);
-			}
-		);
-	});
+				},
+				async (engine) => {
+					await converse(engine, 1, {
+						slot: 1,
+						checkpoints: () => [{ after_message: 0, name: 'a' }],
+					});
+					expect((await namedPositions(engine, 1)).a).toBeGreaterThan(100);
 
-	it('within the prefix that a copied prompt shares are kept by the slot that copies it', async () => {
-		await withEngine(
-			{
-				...lfm2,
-				parallel: 2,
-				kvUnified: true,
-				args: ['--cache-ram', '0', '--no-cache-idle-slots'],
-			},
-			async (engine) => {
-				await converse(engine, 1, {
-					slot: 1,
-					checkpoints: () => [{ after_message: 0, name: 'system' }],
-				});
-				const position = (await namedPositions(engine, 1)).system;
-				expect(position).toBeGreaterThan(100);
-
-				// slot 0 has the system message and a long user message that slot 1's next request shares too, past the
-				// name, which the request doesn't give again
-				const shared: ChatMessage[] = [
-					system,
-					userTurn(1, 60),
-					{ role: 'assistant', content: 'ok' },
-				];
-				let copied: Promise<ChatResult> | undefined;
-				await engine.chat(
-					{
-						...greedy,
-						id_slot: 0,
-						max_tokens: 200,
-						ignore_eos: true,
-						messages: [...shared, userTurn(2)],
-					},
-					{
-						onChunk: () => {
-							copied ??= engine.chat({
-								...greedy,
-								id_slot: 1,
-								messages: [...shared, userTurn(3)],
-							});
+					// slot 1 copies the start of its prompt from slot 0, which is busy with the same system message
+					const asked: ChatMessage[] = [other, userTurn(2)];
+					const result = await chatCopyingFrom(
+						engine,
+						{
+							...greedy,
+							id_slot: 0,
+							messages: [other, userTurn(1)],
+							// stays with slot 0: on slot 1 it would go over the limit with 'b'
+							checkpoints: [{ after_message: 0, name: 'c' }],
 						},
-					}
-				);
-				const result = await copied;
-				expect(result?.timings?.cache_n).toBeGreaterThan(position + 256);
-				expect(await namedPositions(engine, 1)).toEqual({ system: position });
-			}
-		);
-	});
+						{
+							...greedy,
+							id_slot: 1,
+							messages: asked,
+							checkpoints: [{ after_message: 0, name: 'b' }],
+						}
+					);
+					expect(result.timings?.cache_n).toBeGreaterThan(300);
 
-	it('within the prefix that a copied prompt shares bring their checkpoint along if the copy lacks it', async () => {
-		await withEngine(
-			{
-				...lfm2,
-				parallel: 2,
-				kvUnified: true,
-				args: ['--cache-ram', '0', '--no-cache-idle-slots'],
-			},
-			async (engine) => {
-				// named at the start of the second user message
-				const { messages } = await converse(engine, 2, {
-					slot: 1,
-					checkpoints: (turn) =>
-						turn === 1 ? [{ after_message: 2, name: 'second' }] : undefined,
-				});
-				const position = (await namedPositions(engine, 1)).second;
-				expect(position).toBeGreaterThan(100);
-
-				// slot 0 shares the first answer and a long user message after it, where it makes no checkpoint (it is
-				// neither its first nor its last user message, and --checkpoint-min-step is far)
-				const shared: ChatMessage[] = [
-					...messages.slice(0, 3),
-					userTurn(5, 80),
-					{ role: 'assistant', content: 'ok' },
-				];
-				let copied: Promise<ChatResult> | undefined;
-				await engine.chat(
-					{
+					// the slot holds one name, 'b': slot 1's old 'a' went with the prompt the copy replaced
+					const continued = await engine.chat({
 						...greedy,
-						id_slot: 0,
-						max_tokens: 200,
-						ignore_eos: true,
-						messages: [...shared, userTurn(6)],
-					},
-					{
-						onChunk: () => {
-							copied ??= engine.chat({
-								...greedy,
-								id_slot: 1,
-								messages: [...shared, userTurn(7)],
-							});
-						},
-					}
-				);
-				expect(
-					(await slotCheckpoints(engine, 0)).map((c) => c.n_tokens)
-				).not.toContain(position);
-				const result = await copied;
-				expect(result?.timings?.cache_n).toBeGreaterThan(position + 256);
-				expect(await namedPositions(engine, 1)).toEqual({ second: position });
-				const positions = (await slotCheckpoints(engine, 1)).map(
-					(c) => c.n_tokens
-				);
-				expect(positions).toEqual([...positions].sort((a, b) => a - b));
-			}
-		);
-	});
+						id_slot: 1,
+						messages: [
+							...asked,
+							{
+								role: 'assistant',
+								content: result.parts.map((p) => p.text).join('') || 'ok',
+							},
+							userTurn(3),
+						],
+						checkpoints: [{ after_message: 0, name: 'b' }],
+					});
+					expect(continued.timings?.cache_n).toBeGreaterThan(300);
+					expect(Object.keys(await namedPositions(engine, 1))).toEqual(['b']);
+					expect((await namedPositions(engine, 0)).c).toBeGreaterThan(300);
+				}
+			);
+		}
+	);
+
+	promptCopyIt(
+		'within the prefix that a copied prompt shares are kept by the slot that copies it',
+		async () => {
+			await withEngine(
+				{
+					...lfm2,
+					parallel: 2,
+					kvUnified: true,
+					args: ['--cache-ram', '0', '--no-cache-idle-slots'],
+				},
+				async (engine) => {
+					await converse(engine, 1, {
+						slot: 1,
+						checkpoints: () => [{ after_message: 0, name: 'system' }],
+					});
+					const position = (await namedPositions(engine, 1)).system;
+					expect(position).toBeGreaterThan(100);
+
+					// slot 0 has the system message and a long user message that slot 1's next request shares too, past the
+					// name, which the request doesn't give again
+					const shared: ChatMessage[] = [
+						system,
+						userTurn(1, 60),
+						{ role: 'assistant', content: 'ok' },
+					];
+					const result = await chatCopyingFrom(
+						engine,
+						{ ...greedy, id_slot: 0, messages: [...shared, userTurn(2)] },
+						{ ...greedy, id_slot: 1, messages: [...shared, userTurn(3)] }
+					);
+					expect(result.timings?.cache_n).toBeGreaterThan(position + 256);
+					expect(await namedPositions(engine, 1)).toEqual({ system: position });
+				}
+			);
+		}
+	);
+
+	promptCopyIt(
+		'within the prefix that a copied prompt shares bring their checkpoint along if the copy lacks it',
+		async () => {
+			await withEngine(
+				{
+					...lfm2,
+					parallel: 2,
+					kvUnified: true,
+					args: ['--cache-ram', '0', '--no-cache-idle-slots'],
+				},
+				async (engine) => {
+					// named at the start of the second user message
+					const { messages } = await converse(engine, 2, {
+						slot: 1,
+						checkpoints: (turn) =>
+							turn === 1
+								? [{ after_message: 2, name: 'second' }]
+								: undefined,
+					});
+					const position = (await namedPositions(engine, 1)).second;
+					expect(position).toBeGreaterThan(100);
+
+					// slot 0 shares the first answer and a long user message after it, where it makes no checkpoint (it is
+					// neither its first nor its last user message, and --checkpoint-min-step is far)
+					const shared: ChatMessage[] = [
+						...messages.slice(0, 3),
+						userTurn(5, 80),
+						{ role: 'assistant', content: 'ok' },
+					];
+					const result = await chatCopyingFrom(
+						engine,
+						{ ...greedy, id_slot: 0, messages: [...shared, userTurn(6)] },
+						{ ...greedy, id_slot: 1, messages: [...shared, userTurn(7)] }
+					);
+					expect(
+						(await slotCheckpoints(engine, 0)).map((c) => c.n_tokens)
+					).not.toContain(position);
+					expect(result.timings?.cache_n).toBeGreaterThan(position + 256);
+					expect(await namedPositions(engine, 1)).toEqual({ second: position });
+					const positions = (await slotCheckpoints(engine, 1)).map(
+						(c) => c.n_tokens
+					);
+					expect(positions).toEqual([...positions].sort((a, b) => a - b));
+				}
+			);
+		}
+	);
 
 	it('travel through the prompt cache with their slot’s prompt', async () => {
 		const run = (named: boolean) =>

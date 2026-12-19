@@ -1,6 +1,6 @@
 {
     "name": "llama-cpp-wrapper",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "description": "A native Node.js addon wrapper for llama.cpp",
     "homepage": "http://github.com/JoshuaWise/llama-cpp-wrapper",
     "author": "Joshua Wise <joshuathomaswise@gmail.com>",
